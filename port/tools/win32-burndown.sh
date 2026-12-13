@@ -89,10 +89,17 @@ if [ -z "$TSV_PATH" ]; then
     TSV_PATH="$(mktemp "$TMP_BASE/npp-win32-burndown-XXXXXX.tsv")"
 fi
 
-# The TSV destination must be writable before the measurement starts.
+# The TSV destination must be usable before the measurement starts. An existing
+# writable file is fine even when its directory is not writable, because the report
+# is copied over it rather than created in the directory (cp only needs the file).
 TSV_DIR="$(dirname "$TSV_PATH")"
-if [ ! -d "$TSV_DIR" ] || [ ! -w "$TSV_DIR" ]; then
-    echo "win32-burndown.sh: the TSV destination '$TSV_PATH' is not writable (directory '$TSV_DIR')." >&2
+if [ -e "$TSV_PATH" ]; then
+    if [ ! -f "$TSV_PATH" ] || [ ! -w "$TSV_PATH" ]; then
+        echo "win32-burndown.sh: the TSV destination '$TSV_PATH' exists but is not a writable file." >&2
+        exit 1
+    fi
+elif [ ! -d "$TSV_DIR" ] || [ ! -w "$TSV_DIR" ]; then
+    echo "win32-burndown.sh: the TSV destination '$TSV_PATH' cannot be created (directory '$TSV_DIR' is missing or not writable)." >&2
     exit 1
 fi
 if ! TSV_WORK="$(mktemp "$TMP_BASE/npp-win32-tsv-XXXXXX")"; then
