@@ -294,6 +294,45 @@ int runSelfTest(const Options& options)
 		"7 SCI_TEXTWIDTH(STYLE_LINENUMBER, \"_9999\") > 0",
 		"width=" + std::to_string(width) + " pixels");
 
+	// 8 - the Notepad++ "user" (UDL) lexer tokenizes without crashing.
+	// lexilla/lexers/LexUser.cxx defines IsADigit(char) as a call to itself, so a UDL
+	// configuration that reaches the number-detection path recurses instead of checking
+	// the character. A UDL must therefore be configured (properties + keywords) before
+	// the lexer is created, otherwise LexUser early-outs and the path is never reached.
+	{
+		const char *properties[][2] = {
+			{"userDefine.1.desc", "SpikeUDL"},
+			{"userDefine.1.ext", "spiketxt"},
+			{"userDefine.1.keywords", "0"},
+			{"userDefine.1.words", "3"},
+			{"userDefine.1.comment", ""},
+			{"userDefine.1.number", ""},
+		};
+		for (const auto &property : properties)
+		{
+			send(sci, SCI_SETPROPERTY, static_cast<long long>(reinterpret_cast<intptr_t>(property[0])),
+				static_cast<long long>(reinterpret_cast<intptr_t>(property[1])));
+		}
+		ILexer5 *userLexer = CreateLexer("user");
+		check(userLexer != nullptr,
+			"8 CreateLexer(\"user\") returns the Notepad++ UDL lexer",
+			userLexer != nullptr ? "non-null" : "null");
+		if (userLexer != nullptr)
+		{
+			send(sci, SCI_SETILEXER, 0, static_cast<long long>(reinterpret_cast<intptr_t>(userLexer)));
+			const long long userLexerId = send(sci, SCI_GETLEXER, 0, 0);
+			// Tokens that walk the number-detection path (IsNumber -> IsADigit).
+			const std::string udlText = "SpikeUDL 12345 0x1f 12.5 -7 abc123\n";
+			send(sci, SCI_SETTEXT, 0, static_cast<long long>(reinterpret_cast<intptr_t>(udlText.c_str())));
+			send(sci, SCI_COLOURISE, 0, -1);
+			const long long userStyle = send(sci, SCI_GETSTYLEAT, 3, 0);
+			check(userLexerId == SCLEX_USER && userStyle >= 0,
+				"8 Notepad++ user (UDL) lexer tokenizes a configured UDL without crashing",
+				"SCI_GETLEXER=" + std::to_string(userLexerId) + " (SCLEX_USER=" + std::to_string(SCLEX_USER) +
+					"), SCI_GETSTYLEAT=3=" + std::to_string(userStyle) + " after SCI_COLOURISE");
+		}
+	}
+
 	// Not an assertion, but reported: which language does Scintilla think it is using?
 	char language[64] = {};
 	const long long languageLength = send(sci, SCI_GETLEXERLANGUAGE, 0, static_cast<long long>(reinterpret_cast<intptr_t>(language)));

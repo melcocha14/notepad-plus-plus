@@ -135,3 +135,17 @@ INFO  window realized=1 visible=1, Scintilla widget realized=1
 * `fontName="Courier New"` from the model file is passed to Scintilla as-is; Notepad++
   checks the font list first (`ScintillaEditView.cpp:873-882`), Pango falls back silently.
 * Only the `cpp` lexer is exercised.
+
+---
+
+## Correction (P1, supersedes the "work-arounds" section above)
+
+The two build work-arounds described above are **gone**: the vendored trees are no longer pristine.
+`scintilla/include/Sci_Position.h` now includes `<stdint.h>`, and `lexilla/lexers/LexUser.cxx` no longer
+includes `<windows.h>` (its `_itoa` calls became a portable helper). `port/spike/p0/compat/windows.h` was
+deleted, and the Makefile injects neither `-include cstdint` nor `-I compat`.
+
+`make -C lexilla/src` and `make -C scintilla/gtk GTK3=1` now succeed from clean with no extra flags.
+Both divergences are documented, with their upstream disposition, in `port/patches/README.md`.
+
+Assertion 8 was added: it loads the Notepad++ `user` (UDL) lexer and proves it colours a configured UDL.

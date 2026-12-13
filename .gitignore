@@ -179,3 +179,4 @@ lexilla/bin/
 scintilla/gtk/*.o
 lexilla/src/*.o
 *.o
+compile_commands.json

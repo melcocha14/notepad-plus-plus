@@ -1,0 +1,12 @@
+diff --git a/scintilla/include/Sci_Position.h b/scintilla/include/Sci_Position.h
+index 88ad5132b..ccf1af091 100644
+--- a/scintilla/include/Sci_Position.h
++++ b/scintilla/include/Sci_Position.h
+@@ -10,6 +10,7 @@
+ #define SCI_POSITION_H
+ 
+ #include <stddef.h>
++#include <stdint.h>
+ 
+ // Basic signed type used throughout interface
+ typedef ptrdiff_t Sci_Position;

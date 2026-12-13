@@ -4,7 +4,13 @@
 #   make self-test  run the P0 assertions
 #   make run        open the sample in a GTK window
 #
-# The vendored trees are never modified; only their (gitignored) build outputs are produced.
+# The vendored trees carry two small portability patches (see port/patches/README.md);
+# only their (gitignored) build outputs are produced here.
+#
+# NOTE: this is a GNU Makefile, not a shell script. The shellcheck directive below tells
+# the linter to leave make's "VAR += ..." idiom and the intentionally unquoted word
+# splitting of the compiler command lines alone.
+# shellcheck disable=SC2285,SC2068
 
 SCINTILLA_DIR ?= ../../../scintilla
 LEXILLA_DIR ?= ../../../lexilla
@@ -23,12 +29,9 @@ LEXILLA_LIB := $(LEXILLA_LIB_DIR)/liblexilla.so
 
 TARGET := npp_spike
 OBJS := main.o npp_styles.o pugixml.o
-COMPAT_DIR := compat
 
 # -DGTK is mandatory: scintilla/include/ScintillaWidget.h is guarded by "#if defined(GTK)".
-# -include cstdint is mandatory: scintilla/include/Sci_Position.h uses intptr_t without
-# including <cstdint> (the same defect breaks the vendored Lexilla build, see deps below).
-CXXFLAGS += -std=c++20 -O2 -Wall -Wextra -DGTK -include cstdint $(GTK_CFLAGS) \
+CXXFLAGS += -std=c++20 -O2 -Wall -Wextra -DGTK $(GTK_CFLAGS) \
 	-I$(SCINTILLA_DIR)/include -I$(LEXILLA_DIR)/include -I$(NPP_SRC)/pugixml \
 	-DNPP_STYLERS_XML=\"$(abspath $(NPP_SRC))/stylers.model.xml\" \
 	-DNPP_LANGS_XML=\"$(abspath $(NPP_SRC))/langs.model.xml\"
@@ -57,14 +60,13 @@ pugixml.o: $(NPP_SRC)/pugixml/pugixml.cpp
 
 deps: $(SCINTILLA_LIB) $(LEXILLA_LIB)
 
-# One work-around is needed to build the vendored Lexilla on Linux, without touching a
-# single vendored file (see README.md):
-#   scintilla/include/Sci_Position.h uses intptr_t without <cstdint>      -> -include cstdint
-#   lexilla/lexers/LexUser.cxx includes <windows.h> although it uses no  -> compat/windows.h
-#   Win32 API at all (it only needs <string.h> and MSVC's _itoa())
+# The vendored Lexilla now builds on Linux as it stands: the two portability defects
+# (missing <stdint.h> in Sci_Position.h, <windows.h> in LexUser.cxx) are fixed in the
+# vendored trees and documented in port/patches/README.md. No extra flag, no extra
+# include path, no compatibility shim.
 $(LEXILLA_LIB):
 	@echo ">> building Lexilla"
-	$(MAKE) -C $(LEXILLA_DIR)/src CXXFLAGS="-include cstdint -I$(abspath $(COMPAT_DIR))"
+	$(MAKE) -C $(LEXILLA_DIR)/src
 
 $(SCINTILLA_LIB):
 	@echo ">> building Scintilla GTK3"
