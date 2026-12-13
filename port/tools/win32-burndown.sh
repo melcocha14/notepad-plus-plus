@@ -66,6 +66,13 @@ STD="-std=c++17"
 MAX_ERRORS="-fmax-errors=400"
 TMP_BASE="${TMPDIR:-/tmp}"
 
+# A compiler that does not work must stop the tool before the measurement.
+if ! COMPILER_VERSION="$("$CXX" --version 2>&1)"; then
+    echo "win32-burndown.sh: the compiler '$CXX' does not work ('$CXX --version' failed)." >&2
+    exit 1
+fi
+COMPILER_VERSION_LINE="$(printf '%s\n' "$COMPILER_VERSION" | head -n 1)"
+
 TSV_PATH=""
 QUIET=0
 
@@ -80,6 +87,17 @@ done
 
 if [ -z "$TSV_PATH" ]; then
     TSV_PATH="$(mktemp "$TMP_BASE/npp-win32-burndown-XXXXXX.tsv")"
+fi
+
+# The TSV destination must be writable before the measurement starts.
+TSV_DIR="$(dirname "$TSV_PATH")"
+if [ ! -d "$TSV_DIR" ] || [ ! -w "$TSV_DIR" ]; then
+    echo "win32-burndown.sh: the TSV destination '$TSV_PATH' is not writable (directory '$TSV_DIR')." >&2
+    exit 1
+fi
+if ! TSV_WORK="$(mktemp "$TMP_BASE/npp-win32-tsv-XXXXXX")"; then
+    echo "win32-burndown.sh: could not create the TSV scratch file in '$TMP_BASE'." >&2
+    exit 1
 fi
 
 # ---------------------------------------------------------------------------
@@ -166,6 +184,7 @@ total_errors=0
 fatal_files=0
 cxx_standard_files=0
 other_files=0
+no_diag_files=0
 files_in_project=0
 files_not_in_project=0
 capped_files=0
@@ -196,7 +215,7 @@ in_msvc_project() {
     printf '%s\n' "$PROJECT_FILES" | grep -q -F -- "$win_path"
 }
 
-printf 'file\ttotal_errors\tnpp_port_errors\tfirst_error\n' > "$TSV_PATH"
+printf 'file\ttotal_errors\tnpp_port_errors\tfirst_error\n' > "$TSV_WORK"
 
 while IFS= read -r file; do
     rel="${file#"$SRC_DIR"/}"
@@ -224,7 +243,8 @@ while IFS= read -r file; do
         files_not_in_project=$((files_not_in_project + 1))
     fi
 
-    if [ "$err_count" -eq 0 ]; then
+    # Clean means "the compiler really succeeded", not "no error line".
+    if [ "$status" -eq 0 ] && [ "$err_count" -eq 0 ]; then
         files_clean=$((files_clean + 1))
     fi
 
@@ -240,7 +260,10 @@ while IFS= read -r file; do
         if [ "$err_count" -ge 400 ]; then
             capped_files=$((capped_files + 1))
         fi
-        if grep -q 'fatal error:' "$log"; then
+        if [ "$err_count" -eq 0 ]; then
+            # Failed without a diagnostic: its own class, never clean.
+            no_diag_files=$((no_diag_files + 1))
+        elif grep -q 'fatal error:' "$log"; then
             fatal_files=$((fatal_files + 1))
         elif grep ' error: ' "$log" | grep -qE "std::span|std::ranges|requires C\+\+20|only available with .C\+\+20"; then
             cxx_standard_files=$((cxx_standard_files + 1))
@@ -249,8 +272,21 @@ while IFS= read -r file; do
         fi
     fi
 
-    printf '%s\t%s\t%s\t%s\n' "$rel" "$err_count" "$npp_count" "$first_error" >> "$TSV_PATH"
+    printf '%s\t%s\t%s\t%s\n' "$rel" "$err_count" "$npp_count" "$first_error" >> "$TSV_WORK"
 done < <(find "$SRC_DIR" -name '*.cpp' | sort)
+
+# A unit that exited non-zero without a diagnostic was not really compiled:
+# the measurement cannot be attributed to real compilations.
+if [ "$no_diag_files" -gt 0 ]; then
+    echo "win32-burndown.sh: $no_diag_files translation unit(s) exited non-zero without any compiler diagnostic." >&2
+    exit 1
+fi
+
+# The report counts only when the TSV really reached its destination.
+if ! cp "$TSV_WORK" "$TSV_PATH" 2>/dev/null || [ ! -s "$TSV_PATH" ]; then
+    echo "win32-burndown.sh: the TSV could not be written to '$TSV_PATH'." >&2
+    exit 1
+fi
 
 # ---------------------------------------------------------------------------
 # Report.
@@ -258,7 +294,7 @@ done < <(find "$SRC_DIR" -name '*.cpp' | sort)
 
 echo "Notepad++ Win32 burn-down -- measurement of the remaining Windows coupling"
 echo
-echo "compiler          : $("$CXX" --version | head -n 1)"
+echo "compiler          : $COMPILER_VERSION_LINE"
 echo "flags             : $STD $MAX_ERRORS -fsyntax-only"
 echo "seam              : $COMPAT_DIR (every <windows.h> resolves to the seam)"
 echo "include dirs      : ${#INCLUDE_FLAGS[@]} (derived from notepadPlus.Cpp.props)"
@@ -287,6 +323,7 @@ echo "into the coupling numbers above)"
 echo "  files that stopped in the preprocessor (fatal error:) : $fatal_files"
 echo "  files that need a newer C++ standard than -std=c++17   : $cxx_standard_files"
 echo "  files that failed for other reasons                   : $other_files"
+echo "  files that failed without any compiler diagnostic      : $no_diag_files"
 echo "  files that hit the -fmax-errors=400 cap (under-reported): $capped_files"
 if [ "${#MISSING_INCLUDE_DIRS[@]}" -gt 0 ]; then
     echo "  include directories of the Windows build that do not exist in this tree:"

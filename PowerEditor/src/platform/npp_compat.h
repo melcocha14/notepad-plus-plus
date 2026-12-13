@@ -172,6 +172,9 @@ inline void unsupported_result<void>()
 // On the attribute path these expand to a plain declaration carrying the error
 // attribute; on the fallback path they expand to a function template whose
 // body holds the static_assert.
+//
+// Convention: the macro supplies the terminating semicolon, so a call site
+// never has to add one; a redundant ';' is a legal empty declaration.
 // ---------------------------------------------------------------------------
 
 // Every declaration carries the GNU error attribute with the "npp-port:"
@@ -187,11 +190,11 @@ inline void unsupported_result<void>()
 
 #  define NPP_PORT_DECL(ret, name, ...)                                            \
       extern ret name __VA_ARGS__                                                   \
-          __attribute__((error("npp-port: " #name " has no Linux replacement yet")))
+          __attribute__((error("npp-port: " #name " has no Linux replacement yet")));
 
 #  define NPP_PORT_DECL_VOID(name, ...)                                            \
       extern void name __VA_ARGS__                                                  \
-          __attribute__((error("npp-port: " #name " has no Linux replacement yet")))
+          __attribute__((error("npp-port: " #name " has no Linux replacement yet")));
 
 #else
 

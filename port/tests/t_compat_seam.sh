@@ -14,7 +14,9 @@
 #   3. a translation unit that includes <windows.h> -- with the shim directory
 #      on the include path -- must resolve to the seam (it can then use HWND,
 #      which only the seam provides);
-#   4. the script itself exits non-zero if any expectation fails.
+#   4. the script itself exits non-zero if any expectation fails;
+#   5. the Clang branch of the declaration macros expands to a complete
+#      declaration.
 #
 # Every case prints PASS or FAIL, and the exit code is 0 only if all of them
 # passed.
@@ -243,6 +245,26 @@ else
     fail "case 4: the seam must be safe to include twice" \
          "exit $twice_status"
     sed -n '1,5p' "$WORK/twice.log" | sed 's/^/      | /'
+fi
+
+# ---------------------------------------------------------------------------
+# Case 5: the Clang branch of the declaration macros must expand to a
+# complete declaration (its text is compiled here: Clang is not installed).
+# ---------------------------------------------------------------------------
+
+branch="$(sed -n '/^#if NPP_PORT_HAS_ERROR_ATTRIBUTE/,/^#else/p' "$PLATFORM_DIR/npp_compat.h")"
+{
+    printf '%s\n' "$branch" | sed -n '/^#  define NPP_PORT_DECL/,/^$/p'
+    echo 'NPP_PORT_DECL(int, NppPortProbe, (void))'
+    echo 'NPP_PORT_DECL_VOID(NppPortProbeVoid, (void))'
+} > "$WORK/clang_branch.cpp"
+"$CXX" $STD -fsyntax-only -w "$WORK/clang_branch.cpp" > "$WORK/clang_branch.log" 2>&1
+clang_branch_status=$?
+if [ "$clang_branch_status" -eq 0 ]; then
+    pass "case 5: the Clang branch of NPP_PORT_DECL expands to a complete declaration (exit 0)"
+else
+    fail "case 5: the Clang branch of NPP_PORT_DECL must expand to a complete declaration" \
+         "exit $clang_branch_status"
 fi
 
 # ---------------------------------------------------------------------------
