@@ -19,7 +19,10 @@ Baseline analyzed: fresh shallow clone of `github.com/notepad-plus-plus/notepad-
 | comctl32 | `ListView_*` 173, `TB_*` 119, `TreeView_*` 43 | grep |
 | Registry | 49 `Reg*` call sites; `SHGetFolderPath` only 1 | `MISC/RegExt/regExtDlg.cpp`, `Parameters.cpp:1272` |
 | Clipboard | 63 call sites | grep |
-| Wide-char / W-API density | ~5,984 wide-string / wcs / `L"…"` references | grep |
+| Wide-char density (measured, N++-owned only) | **8,435** wide tokens: 1,612 `wchar_t`, 2,064 `wstring`, 4,594 `L"` , 165 `L'` (3,676 excluding literals) over 236 files / 137,957 lines | counted |
+| Wide strings that are only Win32 API currency | 4,146 call sites (3,953 TCHAR-generic + 193 explicit `…W`); they disappear with the UI rewrite | counted |
+| Wide declarations that are real model state | 618 in headers (`Parameters.h` 62, `Buffer.h`, `lastRecentFileList.h`, `shortcut`) | counted |
+| Wide↔UTF-8 seam actually needed | **11 functions** in `ScintillaEditView.cpp` + 8 conversion helpers behind 261 call sites | counted |
 | Backslash path literals | **6** (paths are already abstracted) | grep |
 | `#include <windows.h>` | 167 files in `PowerEditor/src` | grep |
 | Plugins API | 118 `NPPM_*` + 12 `RUNCOMMAND_USER` ids = 130; 33 `NPPN_*`; all built on `WM_USER+1000`; `NppData` carries 3 `HWND` | `MISC/PluginsManager/Notepad_plus_msgs.h:53`, `PluginInterface.h:30-35` |
@@ -315,9 +318,12 @@ build as the parity oracle.
 
 ## 5. Risks (ranked by how they can kill the project)
 
-1. **`wchar_t` is 2 bytes on Windows, 4 on Linux** (~5,984 wide-API sites). N++ is `wchar_t`-centred.
-   Policy needed: `char16_t` + explicit conversions at boundaries (or ICU). Mechanical but app-wide, and
-   a wrong choice here means touching every file twice.
+1. **`wchar_t` is 2 bytes on Windows, 4 on Linux** — 8,435 wide tokens, but only ~150 sites are real work.
+   **Decided (D6): keep `wchar_t` as UTF-32**, replace the converters and audit the `sizeof(wchar_t)` and
+   `boostregex` sites. Both alternatives were rejected on measured grounds, not taste: `-fshort-wchar`
+   breaks at the glibc/libstdc++/vendored-Scintilla boundary, and `char16_t` rewrites 8,435 sites to buy
+   nothing this port needs. Residual risk: a 2-byte assumption hiding in code the counts cannot see
+   (string widths computed from byte counts, e.g. `clipboardHistoryPanel.cpp:185-187`).
 2. **Message-loop semantics.** 885 `SendMessage`, modal loops inside dialogs (`FindReplaceDlg.cpp:7111`),
    `IsDialogMessage` tab navigation, accelerator precedence, `WM_DPICHANGED`. A dispatch shim keeps this
    tractable; skipping the shim turns it into a redesign.
@@ -388,8 +394,25 @@ rejected". Consequences, decided:
 
 ### Still open at P0
 
-- **D6 `wchar_t` policy** — `char16_t` seam vs UTF-32 (`wchar_t` on Linux) internally. Decide before P1
-  starts; it touches every file.
+- **D6 `wchar_t` policy — DECIDED: keep `wchar_t`/`std::wstring` and treat it as UTF-32 on Linux.**
+  Not `char16_t`, not `-fshort-wchar`. The measurement decides it:
+
+  | Policy | Measured cost | Verdict |
+  | --- | --- | --- |
+  | A `-fshort-wchar` | breaks **81 glibc `wcs*` sites** (glibc's `wchar_t` is 4 bytes), libstdc++'s `std::wstring` instantiations and `std::locale` facets, and makes vendored **Scintilla internally inconsistent** (`UniConversion.cxx:275` branches on `sizeof(wchar_t)==2` while `Document.cxx:3215-3223` branches on `#ifdef _WIN32`) → astral characters truncated in code `AGENTS.md` forbids editing | rejected |
+  | B `char16_t`/`std::u16string` | **8,435 token sites** (4,594 wide literals + 2,064 `wstring` + 1,612 `wchar_t` + 165 `L'`), 1,578 declarations, new `char16_t` converters where pugixml has none (`NppXml.h:180,214`), plus a change of shape in the plugin ABI | rejected |
+  | **C `wchar_t` as UTF-32** | **~8 conversion functions** (all 261 call sites funnel through `Common.cpp:398,478,525,556,607,621`), **37 `sizeof(wchar_t)` sites**, the **98 MSVC-only sites** (`wcscpy_s`, `_wcsicmp`, `_snwprintf`, `_wtoi`) that must be rewritten under *any* policy, and **2 boostregex files** | **chosen** |
+
+  Why C is cheap: the 4,594 `L"…"` literals need **no change** (GCC emits them as 4-byte wide), the 81
+  glibc `wcs*` calls **work natively**, `pugixml`'s `wchar_selector<4>` (`pugixml.cpp:1877-1896`) already
+  handles the case, and the Scintilla edge is already UTF-8 (`Buffer.cpp:1364`, keyword lists at
+  `ScintillaEditView.cpp:3621`").
+
+  Migration list this creates (P1/P2): replace the Win32 converters in `MISC/Common/Common.cpp` with
+  portable UTF-8↔UTF-32; audit the 37 `sizeof(wchar_t)` sites (they are buffer arithmetic and survive, but
+  `Common.cpp:2476` compares against `UINT16_MAX/sizeof(WCHAR)` and assumes 2 bytes); rewrite the 98
+  MSVC-only string functions; and audit `boostregex/UTF8DocumentIterator.h:88` (`wchar_t m_character[2]`
+  surrogate pairs) — the one place that is UTF-16 by construction.
 - **D7 Dock container** — custom container vs `libpanel`/`libadwaita` (tear-off tabs need custom code
   either way).
 - **D8 Plugin policy for post-v1** — native `npp-linux` ABI + curated compat vs no plugins at all.
