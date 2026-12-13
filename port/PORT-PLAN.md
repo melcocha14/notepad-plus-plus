@@ -172,16 +172,42 @@ The kill criterion did not fire: the GTK layer covers everything N++ needs that 
 - `fontStyle` bits are N++'s: **1=bold, 2=italic, 4=underline** (`MISC/Common/NppConstants.h:305-310`,
   applied at `ScintillaComponent/ScintillaEditView.cpp:887-893`).
 
-**Two portability defects found in the vendored trees** (worked around in the spike, fix belongs in P1):
+- **`SCI_GETTEXT` changed signature in Scintilla ≥4**: it is *(length, buffer)* and always reads from position 0 —
+  use `SCI_GETTEXTRANGE` for a range. `SCI_ADDTEXT`/`SCI_APPENDTEXT` take *(length, NUL-terminated text)* and
+  `ADDTEXT` inserts at the caret. `SCI_GETSELECTIONTEXT` no longer exists. Notepad++'s 5.7.0 tree already
+  follows these, but any code copied from older Scintilla examples will silently corrupt or crash.
+
+**Two portability defects found in the vendored trees** — fixed in P1, both now in `port/patches/`
+(see that directory's README for the diffs, the reasoning and the upstream disposition):
 
 1. `scintilla/include/Sci_Position.h:12-21` uses `intptr_t` without `<cstdint>` → breaks on GCC 14.
 2. `lexilla/lexers/LexUser.cxx:24` includes `<windows.h>` while using no Win32 API (only MSVC `_itoa`),
    and it cannot be excluded because `lexilla/src/Lexilla.cxx:182,340` registers `lmUserDefine`.
    The spike works around it with `port/spike/p0/compat/windows.h` on Lexilla's include path only.
 
-**GTK4 gate: BLOCKED, not failed.** `libgtk-4-dev` is not installed on this machine and `apt` needs the
-owner's password. GTK3 therefore stands by default; the gate remains open as the first thing to run when
-the package is available (`apt install libgtk-4-dev`, then a third-party Scintilla GTK4 backend).
+**GTK4 gate: FAIL → GTK3 confirmed as the port's toolkit.** Not on distribution support — on backend parity.
+Run against `bugaevc/scintilla` branch `gtk4` (commit `3ba9b8f0`), the only backend that built here
+(`make -C gtk4 shared`, exit 0, `libscintilla.so` 1.7 MB):
+
+| Check | Result |
+| --- | --- |
+| widget + text, dynamic Lexilla `ILexer5`, number margin + markers, annotations, colours from `stylers.model.xml`, clipboard (`GdkClipboard` `text/plain;charset=utf-8`) | **PASS** (5) |
+| `GtkAccessibleText` + role `TEXT_BOX` | **PASS** |
+| **drag and drop** | **FAIL** — zero drag references in the GTK4 backend, no `GtkDropTarget`/`GdkDragDest`; GTK3 has `gtk_drag_dest_set` (`scintilla/gtk/ScintillaGTK.cxx:671`). Opening a file by drop is core Notepad++ behaviour |
+| IME | **NOT-TESTABLE** — `GtkIMContext` wiring exists (`gtk4/ScintillaView.cxx:18,420,450,913`) but no ibus round-trip |
+| 1 GB file | PASS but 6.08 s load, peak RSS 3 595 MiB (~3.6× file size; 41 s from tmpfs) |
+
+Decisive factor beyond the failure: **that backend is Scintilla 5.5.8 while the tree vendors 5.7.0**. Lexilla 5.6.0
+refuses to build against 5.5.8 headers (`LexSearchResult.cxx` needs `SearchResultMarkings`). Choosing GTK4
+would mean maintaining a third-party backend fork two minor versions behind, losing upstream fixes, and
+owning drag-and-drop yourself — on top of `libadwaita` and `libpanel` not being installed here either.
+
+The gate is reproducible: `make -C port/gate-gtk4 checks` (needs the backend cloned to `/tmp/gtk4-gate`).
+Decision recorded: GTK3, with the `platform/gtk/` adapter boundary kept thin so a future GTK4 move stays a
+contained project. Revisit only if upstream Scintilla ships its own GTK4 backend at 5.7+ parity.
+
+Also noted for P2: large-file memory is ~3.6× file size (Scintilla's own behaviour), so a 1 GB file costs
+3.5 GB RSS. Notepad++ has the same characteristic; do not treat it as a port regression, but do document it.
 
 
 ### P1 — Platform seam (2–3 weeks)
@@ -336,7 +362,9 @@ REA is a support tool here. It does not port anything.
 - **D1 Strategy — A: GTK shell over Scintilla GTK.** Rewrite `WinControls` + message pump + resources;
   reuse engine, model and data. No Wine at runtime.
 - **D2 Language — C++17.** Rationale in §2 "Language".
-- **D3 Toolkit — GTK3 first**, behind `platform/gtk/`; GTK4 promoted only if the P0 gate passes.
+- **D3 Toolkit — GTK3**, decided by evidence: the P0 GTK4 gate fails on drag-and-drop and its backend is a
+  third-party fork two Scintilla minors behind (see §4 P0). `platform/gtk/` stays thin so GTK4 remains a
+  contained future project rather than a rewrite.
 - **D4 Scope of v1 — MVP:** editor + engine + tabs + session + encoding/EOL + *Find in Files* +
   highlighting + dark theme + shortcuts + UDL subset + shortcut mapper. **No plugins, no DocumentMap,
   no macro, no ProjectPanel, no tray icon, no shell integration.** Shipped as AppImage/Flatpak under its
