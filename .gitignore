@@ -180,3 +180,6 @@ scintilla/gtk/*.o
 lexilla/src/*.o
 *.o
 compile_commands.json
+
+# Agent harness artefacts (pre-existing, not part of the port)
+.atl/

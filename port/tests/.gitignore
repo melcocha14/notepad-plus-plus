@@ -1,0 +1,4 @@
+# build artefacts of the unit tests
+*.o
+/t_unicode
+/t_unicode_asan
