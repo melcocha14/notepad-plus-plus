@@ -1,0 +1,2 @@
+# Local editor / language-server caches (not part of the gate).
+.cache/
