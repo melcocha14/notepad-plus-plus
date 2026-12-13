@@ -166,3 +166,16 @@ PowerEditor/src/MISC/md5/RCa06792
 *.db
 *.sln
 *.opendb
+#-------------------------------------------------------------------------------
+# Linux port (port/)
+port/spike/**/*.o
+port/spike/**/build/
+port/spike/p0/out/
+port/spike/**/bin/
+
+# Vendored engine build output produced by the spike
+scintilla/bin/
+lexilla/bin/
+scintilla/gtk/*.o
+lexilla/src/*.o
+*.o

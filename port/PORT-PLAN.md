@@ -1,0 +1,331 @@
+# Native Linux port of Notepad++ — engineering plan
+
+Scope: a native ELF application, no Wine at runtime, reusing Notepad++'s own source (GPLv3).
+Baseline analyzed: fresh shallow clone of `github.com/notepad-plus-plus/notepad-plus-plus` under
+`upstream/notepad-plus-plus` (Scintilla 5.7.0, Lexilla 5.6.0).
+
+---
+
+## 1. What the code actually is (measured, not guessed)
+
+| Fact | Value | Evidence |
+| --- | --- | --- |
+| App C/C++ LOC (`PowerEditor/src`) | 160,518 (cpp 134,447 + h 26,071), 123 `.cpp`, 162 `.h` | counted |
+| `WinControls/` (the Win32 widget toolkit) | 53,872 LOC = 34% of the app | dir sum |
+| Resources | 26 `.rc`, 69 `DIALOG` templates, 1 `MENU` with 584 `MENUITEM`, 0 `ACCELERATORS` | `PowerEditor/src/*.rc`, `Notepad_plus.rc:443` |
+| Win32 message surface | `SendMessage/PostMessage` 885 call sites, 139 distinct `WM_*`, 33 custom `WM_*` | grep |
+| Window classes | 53 `CreateWindowEx`, 6 `RegisterClassEx` | grep |
+| GDI | 419 font/bitmap/brush/DC call sites | grep |
+| comctl32 | `ListView_*` 173, `TB_*` 119, `TreeView_*` 43 | grep |
+| Registry | 49 `Reg*` call sites; `SHGetFolderPath` only 1 | `MISC/RegExt/regExtDlg.cpp`, `Parameters.cpp:1272` |
+| Clipboard | 63 call sites | grep |
+| Wide-char / W-API density | ~5,984 wide-string / wcs / `L"…"` references | grep |
+| Backslash path literals | **6** (paths are already abstracted) | grep |
+| `#include <windows.h>` | 167 files in `PowerEditor/src` | grep |
+| Plugins API | 118 `NPPM_*` + 12 `RUNCOMMAND_USER` ids = 130; 33 `NPPN_*`; all built on `WM_USER+1000`; `NppData` carries 3 `HWND` | `MISC/PluginsManager/Notepad_plus_msgs.h:53`, `PluginInterface.h:30-35` |
+| Scintilla/Lexilla | vendored **unpatched** copies (only `SCI_OWNREGEX` + boost-regex wiring in `boostregex/nppSpecifics.mak`); `win32/`, `gtk/`, `cocoa/`, `qt/` platform layers all present | verified |
+| Threads | 5 (`TextTroller`, `TextPlayer`, `backupDocument`, `monitorFileOnChange`, `ReadDirectoryChanges`); `std::mutex` 37, `CRITICAL_SECTION` 0 | `Notepad_plus.cpp:8412,8651,8968,9229` |
+| Build | MSBuild (`notepadPlus.vcxproj`, v143/v145, Win32/x64/ARM64) + MinGW makefile; one Windows-only `CMakeLists.txt`; no `.sln` in tree; no Meson | `PowerEditor/visual.net/`, `PowerEditor/gcc/makefile` |
+| Tests | none | verified |
+| Dark mode / DPI / theming | `NppDarkMode.cpp` 5,085 + `dpiManagerV2` + `IatHook` + `UAHMenuBar` | `PowerEditor/src/` |
+
+### Consequences of those numbers
+
+1. **The engine is free.** Scintilla 5.7.0 + Lexilla 5.6.0 ship their own GTK/Cocoa/Qt platform layers and
+   N++ has *not* patched Scintilla's core (no `.patch`, no `#ifdef NOTEPADPLUS`, no private `SCI_*`).
+   All 147 `SCI_*` constants N++ uses exist in upstream Scintilla. So the hardest-to-clone component
+   (the editor widget + 100+ lexers) is already portable C++ — it just isn't the build that N++ compiles.
+2. **The UI is the port.** `WinControls/` (34%) + the message pump + `.rc` resources are what must be
+   rebuilt. Everything else (`Parameters.cpp` 9,608, buffer model, `NppIO.cpp`, UDL/langs/stylers XML,
+   session XML, `shortcut.xml`, localization XML) is data/logic that survives.
+3. **~10–15k LOC should be deleted, not ported**: `NppDarkMode`, `dpiManagerV2`, `IatHook`, `UAHMenuBar`,
+   `ReadDirectoryChanges`, `WinGUp` updater, registry shell integration. GTK/XDG/inotify/distro replace them.
+4. **Command IDs are the reuse lever.** N++ dispatches commands through `NppBigSwitch.cpp` (4,687) and
+   `NppCommands.cpp` (4,661) on numeric IDs from `menuCmdID.h`, and the menu text lives in one `.rc`
+   resource with 584 items. If the GTK menu is *generated* from that `.rc` at build time preserving IDs,
+   ~9.3k LOC of command logic ports with mechanical edits instead of a redesign.
+5. **The message bus is the second lever.** 885 `SendMessage`s and 139 `WM_*` are the app's nervous
+   system. Don't redesign it into signals first — implement a small in-process
+   `npp::MessagePort::send(target, msg, w, l)` dispatch table so `WndProc` bodies translate 1:1, and
+   refactor to native callbacks only where a widget forces it.
+
+---
+
+## 2. Porting strategies (choose one before writing code)
+
+| | A. GTK shell over Scintilla GTK | B. Qt6 shell over QScintilla | C. Winelib (compile the Win32 source to ELF) | D. Own win32/comctl32 shim over GTK |
+| --- | --- | --- | --- | --- |
+| Reuses N++ engine as-is | yes (vendored Scintilla+Lexilla) | no (QScintilla, different version/lexer loading) | yes | yes |
+| Runtime dependency | GTK | Qt | **libwine** | GTK + your shim |
+| Truly native | yes | yes | ELF, but Wine implemented Win32 inside your process | yes |
+| Shell LOC to rewrite | ~54k mapped to GTK widgets | ~54k rewritten to Qt, plus losing ID/message semantics | ~0 to start | ~0 to start, but you now own a mini-Windows |
+| Long-term cost | medium: widget mapping is boring, finishing is finite | high: rewrite the shell *and* re-derive engine glue | **very high**: you maintain a Win32 emulator, debug two event loops, still linked to Wine | highest: same as C but nobody upstreams the shim |
+| Time to first window | ~2–4 weeks (spike) | ~3–5 weeks | ~1–2 weeks | ~4–8 weeks |
+| Verdict | **recommended** | legitimate, but that is *reimplementation* (Notepad Next / LinuxPad++), not a port | rejected: contradicts "no Wine" | only as a throwaway bootstrap |
+
+Note on prior art: `dail8859/NotepadNext` (Qt, alive), `notepadqq` (Qt, **unmaintained**, removed from
+Debian), `mixelpixx/notepad-plus-plus-linux`, `nextpad-plus-plus/nextpad-plus-plus-linux`,
+`lord3nd3r/notepad-plus-plus` (GTK3 claim) all exist. None is a maintained *port of the N++ source*;
+they are clones. Treat them as references for UI mapping, not as a base.
+
+### Language: C++ (C++17, as upstream) — decided
+
+Not a language preference; it is arithmetic on what is being reused.
+
+- The ~106k LOC worth keeping (`Parameters` 9.6k, `NppIO` 3k, `Buffer`, document model, UDL, config XML,
+  localization, `langs.model.xml`, sessions, shortcut map) are **C++**. Moving to Rust or Go does not
+  translate them: it discards and rewrites them.
+- Cost equation: C++ = rewrite 54k (UI only). Rust/Go = rewrite 160k plus a binding.
+- **Decisive fact:** Lexilla exposes no C API — `CreateLexer()` returns `ILexer5*`, a C++ interface with
+  a vtable. Any Rust/Go host must compile a C++ shim around it, so C++ stays in the build anyway and a
+  second language is added *on top of* the code being ported.
+- Upstream keeps improving those 106k LOC every release; with an FFI boundary none of that reaches a
+  Rust/Go port.
+- **Go:** unsuitable here. `cgo` + GObject + a C++ vtable is the worst crossing of the three, and the
+  language's strengths are CLI/services. **C (plain):** not a migration toward anything; the existing
+  code is already C++ and a 54k-LOC GUI shell in C in 2026 is a regression.
+- **Where Rust does fit:** thin, additive, clean C-ABI components — a file indexer for *Find in Project*,
+  an out-of-process (sandboxed) plugin host, or a regex replacement for boost-regex on Linux. Additive
+  only; never the base.
+- If a Rust implementation of an editor is the actual goal, that is a **clone** (gtk-rs + the Scintilla GTK
+  widget + a Lexilla C++ shim), not a port: it forfeits config/UDL/session/localization compatibility and
+  turns a 4–6 month MVP into 12–24 months.
+
+### Toolkit: GTK3 now, GTK4-ready boundary — decided
+
+GTK4 remains attractive (live toolkit, `libadwaita`, Wayland/HiDPI, and `GMenu` is *data*, which suits the
+`.rc` menu transpiler better than GTK3's widget tree). It is not the first target because of one fact:
+**the Scintilla 5.7.0 tree this project compiles ships only `gtk/`**; the two GTK4 backends are community
+ports and neither reaches parity with GTK3 on IME, accessibility, drag-and-drop, clipboard and
+annotations. Adding an immature editor backend on top of an already enormous UI migration is the classic
+way this kind of project stalls.
+
+Every Scintilla and widget touch therefore goes through `platform/gtk/` (one adapter layer), so a GTK4
+move later is a contained 4–8 week project instead of a second rewrite. P0 still runs the GTK4 gate so
+the decision stays evidence-based.
+
+---
+
+## 3. Target architecture
+
+```
+GTK window (GtkApplication, GtkHeaderBar/AdwToolbarView)
+├── Menu bar / context menus ── generated from Notepad_plus.rc (IDs preserved) at build time
+├── ToolBar ── GtkBox of GtkToggleButton + N++ bitmaps (toolbarButtonsConf.xml kept)
+├── Paned / dock area ── GtkPaned + custom container (floating/tear-off needs custom code)
+│   ├── DocTabView ── GtkNotebook (tear-off + detach = custom)
+│   ├── ScintillaEditView ── ScintillaView (Scintilla GTK) + N++ styles/lexers
+│   └── Dock panels ── Plugins, FunctionList, Project, DocumentMap, ClipboardHistory…
+├── StatusBar ── GtkLabel set
+└── platform/ (new, replaces win32)
+    ├── paths (XDG: ~/.config/notepad++ , XDG_DATA_HOME) ─ replaces registry
+    ├── files (UTF-8 <-> UTF-16 seam, atomic save)
+    ├── clipboard, drag&drop (GtkDropTarget), spawn (GtkSubprocess), notifications
+    ├── file watch (inotify) — replaces ReadDirectoryChanges (106+173 LOC)
+    ├── message port (SendMessage/dispatch-table shim for WM_/NPPM_)
+    └── dialogs (69 .rc templates -> GTK/Blueprint, 8 by hand)
+```
+
+Locked: C++17, GTK3 behind `platform/gtk/`, MVP scope, fork with a `linux` branch (see §7).
+Still open at P0: `wchar_t` policy, dock container, plugin ABI (out of v1 scope).
+
+---
+
+## 4. Phases, exit criteria, effort
+
+Estimates are for **one senior developer full-time**, and they are honest, not optimistic.
+
+### P0 — Feasibility spike (1–2 weeks)
+Build vendored `scintilla/gtk` + `lexilla/src` with CMake on this machine; a GTK3 window with a
+`ScintillaView` showing N++ styles, one `.udl`, and highlighting from `stylers.model.xml`.
+**Exit:** editing, syntax highlighting, and `SCI_*` calls from N++-style code all work; Lexilla lexers
+are loaded from a build artifact (`ILexer5` via `SCI_SETILEXER`).
+**Also in P0:** verify the vendored Scintilla/Lexilla trees are byte-identical to upstream 5.7.0/5.6.0
+(no hidden N++ edits), and run the **GTK4 gate**: test a GTK4 Scintilla backend against IME (ibus),
+accessibility, file drag-and-drop, rich-text clipboard, 1 GB file scrolling, and marginal/annotations.
+All pass → switch to GTK4 without cost. One fails → GTK3. Timebox the gate at 10 working days.
+**Kill criteria:** if Scintilla's GTK layer can't provide what N++ needs (`SCI_SETILEXER`, `ILexer5`
+loading, marginal/annotations, any `SCI_*` N++ uses that GTK lacks), re-decide the strategy.
+
+### P1 — Platform seam (2–3 weeks)
+New `PowerEditor/src/platform/`; `npp_compat.h` replaces `<windows.h>` with hard-failing stubs so the
+Win32 dependency becomes a *counter*. Port `Parameters` (9,608 LOC) to XDG, encoding seam (UTF-8 core),
+clipboard, spawn, inotify watcher, single-instance.
+**Do this in P1, even though no plugin loads yet:** introduce `npp_handle` (opaque, never a raw pointer to a
+public struct) and route every `SendMessage(target, msg, w, l)` through `npp::MessagePort::send(...)` with
+the numeric `WM_*`/`NPPM_*` values preserved. This is the plugin ABI skeleton; building it later means
+re-editing 885 call sites plus every plugin-facing signature. Cost now: hours. Cost later: weeks.
+**Exit:** `NppIO`, `Buffer`, `Parameters`, `Utf8_16`, `EncodingMapper`, `localization` compile and pass
+file-level round-trips without any Win32 header. Burn-down metric = compile errors per module.
+
+### P2 — Editor core (3–5 weeks)
+`ScintillaEditView` (4,986) → adapter over `ScintillaView`; `DocTabView` → `GtkNotebook`; doc model,
+autosave thread, session save/restore (`session.xml` stays compatible), encoding detection (uchardet is
+already portable).
+**Exit:** open/edit/multi-doc/save, session restore, EOL/encoding conversions, large-file behaviour.
+
+### P3 — Chrome and commands (3–4 weeks)
+`.rc` → GTK menu generator (IDs preserved), toolbar, status bar, dock container, GTK CSS dark/light,
+shortcuts (`shortcut.xml` + `ShortcutMapper` grid kept, dispatch via `GtkShortcutController`).
+**Exit:** every menu item exists and dispatches to `NppBigSwitch`; user shortcuts editable and persisted.
+
+### P4 — Dialogs (4–6 weeks)
+69 templates: hand-port the 8 that carry the product (`FindReplaceDlg` 7,398, `preferenceDlg` 7,455,
+`UserDefineDialog` 2,120, `ShortcutMapper`, `RunDlg`, `AboutDlg`, `WindowsDlg`, file dialogs); stub the rest.
+**Exit:** find/replace incl. *Find in Files*, preferences subset, UDL editor.
+
+### P5 — Parity features (ongoing, 2–4 months)
+Macro, DocumentMap (needs minimap support — hardest), FunctionList, ProjectPanel, ClipboardHistory,
+VerticalFileSwitcher, tray icon (StatusNotifierItem), plugins admin (rethought: no in-app DLL download),
+shell integration (`.desktop`, MIME types, "open with").
+
+### P6 — Plugin ABI (post-v1, 6–10 weeks + per-plugin work)
+
+Windows `.dll` plugins cannot load in a Linux process — no PE loader, and embedding one means embedding
+Wine. The plugin *sources* mostly can, and that is the real path: recompile, not adapt, and only where
+the plugin touches Win32 directly.
+
+The ABI keeps what makes N++ plugins portable: **the same numeric `NPPM_*`/`NPPN_*` constants and the same
+`(msg, wParam, lParam)` call shape**, with `HWND` replaced by `npp_handle`:
+
+```c
+/* npp-plugin-abi.h — MIT, with an explicit linking exception (see legal note below) */
+typedef struct { npp_handle npp; npp_handle scintilla_main; npp_handle scintilla_second; } NppData;
+intptr_t npp_send_message(npp_handle h, unsigned int msg, uintptr_t w, intptr_t l);
+```
+
+Because the call shape survives, a plugin's mechanical delta is one sed pass:
+`SendMessage(nppData._nppHandle, NPPM_X, ...)` → `npp_send_message(nppData.npp, NPPM_X, ...)`, plus the
+header swap. A plugin that only sends messages and edits buffers ports in **hours**.
+
+Three tiers, and you need all three to be honest about coverage:
+
+| Tier | Shape | Covers | Cost per plugin | Runtime |
+| --- | --- | --- | --- | --- |
+| **T1 native `.so`** | recompiled against `npp-plugin-abi.h`, GTK3 for any panel | action plugins (text transforms, exporters, indentation, sorting) | 0.5–5 days; panels are the expensive part | GTK3 |
+| **T1-hard native `.so`** | same, but the plugin owns Win32 dialogs (`CreateWindowEx`, `DialogBoxParam`, custom controls) | plugin UIs, marginal painters, `NppExec`-style consoles | 2–6 weeks: the plugin's UI must be rebuilt | GTK3 |
+| **T3 legacy bridge** | Wine-hosted plugin server, out-of-process, `NPPM_*`/`SCI_*` forwarded over a local socket | Windows-only binaries with no public source | ~2 weeks of infra, then free | **Wine, opt-in, per plugin** |
+
+Bootstrap set (the acceptance proof): `mimeTools`, `NppConverter`, `NppExport`. Measured, they are **cheap
+T1-hard**, not pure T1 — each owns a few small dialogs (18 files, 1–3 `DialogBox`, 23–37 `HWND` refs), so
+budget days each rather than hours. `nppPluginList` is a different animal: it is the *catalogue*, and it
+is where most of the work actually lives.
+
+**Measured demand (see `PLUGIN-AUDIT.md`)** — 26 plugins from the official catalogue, 246 entries:
+7 tier-T1, 19 tier-T1-hard. The messages that dictate the ABI's *shape*, not just its numbers:
+`NPPM_GETPLUGINSCONFIGDIR` (20/26 plugins), `NPPM_DMMREGASDCKDLG` (12/26),
+`NPPM_MODELESSDIALOG` (11/26), `NPPM_ADDTOOLBARICON_FORDARKMODE` (11/26). Consequences:
+
+- the ABI needs `npp_widget(npp_handle)` → `GtkWidget*` for panel hosting, because a dozen plugins bring a
+  docked panel and an `HWND` cannot be handed to GTK;
+- icons need a descriptor (path + scale + dark variant), not `HBITMAP`/`HICON` — 302 icons × ~7 scales are
+  exchanged this way;
+- implementing the **top 20 messages covers 59%** of 881 measured call sites (top 40 = 78%). Ship those,
+  not 130.
+- The catalogue is **three toolchains, not one**: 22 of 26 are C/C++, but `CSVLint` and `CsvQuery` are C#
+  (.NET is native on Linux — a cheap separate host path) and `PreviewHTML`/`NppQrCode64` are Delphi
+  (expensive, drop or rewrite).
+
+**Plugins Admin is the real cost, not the ABI.** The shipped catalogue downloads Windows DLLs from a
+Windows endpoint. A Linux catalogue needs: `.so` artifacts, per-ABI-version gating, a manifest with
+ABI/GTK/arch fields, and a placement rule that survives Flatpak (install into
+`$XDG_DATA_HOME/<app>/plugins`, or ship as a Flatpak extension — never into the app directory). Budget
+6–10 weeks **for the ABI** and separately for this.
+
+**Legal note:** publish the ABI header under a permissive licence with an explicit linking exception.
+N++'s `PluginInterface.h` is GPLv3, which leaves the status of proprietary plugins as an argument you do
+not want; a permissive header for the Linux ABI avoids it entirely while N++ itself stays GPLv3.
+
+**Before committing to P6, the audit is already done** (`PLUGIN-AUDIT.md`): it converts "plugins someday"
+into the coverage numbers above. What remains is re-running the same grep on any plugin you actually want
+to ship, which takes minutes per plugin.
+
+### P7 — Packaging, CI, tests
+CMake + Ninja, GitHub Actions on Linux, Flatpak (`org.notepad--.NotepadPP`-style manifest), AppImage, deb.
+Regression tests: golden files for encoding/EOL/session round-trips; screenshot diff against the Wine
+build as the parity oracle.
+
+**Total honest sizing:** usable editor with N++ feel = **P0–P4 ≈ 4–6 months solo**; respectable parity
+≈ **12–18 months**; full parity incl. plugins ≈ **24+ months** plus permanent upstream-sync cost.
+
+---
+
+## 5. Risks (ranked by how they can kill the project)
+
+1. **`wchar_t` is 2 bytes on Windows, 4 on Linux** (~5,984 wide-API sites). N++ is `wchar_t`-centred.
+   Policy needed: `char16_t` + explicit conversions at boundaries (or ICU). Mechanical but app-wide, and
+   a wrong choice here means touching every file twice.
+2. **Message-loop semantics.** 885 `SendMessage`, modal loops inside dialogs (`FindReplaceDlg.cpp:7111`),
+   `IsDialogMessage` tab navigation, accelerator precedence, `WM_DPICHANGED`. A dispatch shim keeps this
+   tractable; skipping the shim turns it into a redesign.
+3. **Docking.** N++'s `DockingWnd` supports floating/tear-off containers (1,021 + 1,742 + 938 LOC).
+   `GtkPaned` has none of it; `libpanel`/`libadwaita` cover panels but not tear-off tabs.
+4. **Scintilla GTK4 maturity.** Mitigated by decision: GTK3 behind `platform/gtk/`, GTK4 gate in P0.
+   Residual risk is GTK3's freeze (no `libadwaita` look) and a future forced migration; both are contained
+   by the adapter boundary, not eliminated.
+5. **Ecosystem loss.** 130 `NPPM_*` + 33 `NPPN_*` + `HWND`s means the plugin catalogue does not carry
+   over. This is a product decision, not a technical one.
+6. **Trademark.** GPLv3 allows the fork; the *name* "Notepad++" is Don Ho's. Ship under a different name.
+7. **Upstream drift.** The port touches 167 files. Fork with a `linux` branch, keep `platform/` additive,
+   and run a CI job that measures merge conflict surface on every upstream release; don't maintain a
+   private copy of Scintilla — sync it as a subtree.
+8. **No tests exist.** Everything you want to keep needs a test written at port time; budget for it.
+
+---
+
+## 6. Where reverse engineering (REA) actually helps — and where it wastes time
+
+The full GPL source is in hand, so decompiling for *logic* is wasted effort. REA pays off in three
+narrow, concrete places:
+
+1. **Resource parity** from the shipped `notepad++.exe` (8.3 MB, available in the local Wine prefix):
+   `inspect_pe_resources` gives the exact icon groups (multi-DPI), toolbar bitmaps, dialog metrics and
+   menu strings — so the GTK port matches pixel intent without guessing from `.rc` alone.
+2. **Plugin ABI curation**: native analysis of `mimeTools.dll`, `NppConverter.dll`, `NppExport.dll`,
+   `nppPluginList.dll` answers "which of the 130 `NPPM_*` do real plugins call, with what arguments" →
+   implement that set first instead of all 130 blind.
+3. **Behavioural oracle**: the Wine-installed Notepad++ is the reference implementation for edge cases
+   (encoding detection, EOL, session XML, marginal rendering). Runtime observation with REA captures it
+   as reproducible evidence for regression tests. Wine is used as a *test oracle only* — never at runtime.
+
+REA is a support tool here. It does not port anything.
+
+---
+
+## 7. Decisions
+
+### Recorded (owner, before P0)
+
+- **D1 Strategy — A: GTK shell over Scintilla GTK.** Rewrite `WinControls` + message pump + resources;
+  reuse engine, model and data. No Wine at runtime.
+- **D2 Language — C++17.** Rationale in §2 "Language".
+- **D3 Toolkit — GTK3 first**, behind `platform/gtk/`; GTK4 promoted only if the P0 gate passes.
+- **D4 Scope of v1 — MVP:** editor + engine + tabs + session + encoding/EOL + *Find in Files* +
+  highlighting + dark theme + shortcuts + UDL subset + shortcut mapper. **No plugins, no DocumentMap,
+  no macro, no ProjectPanel, no tray icon, no shell integration.** Shipped as AppImage/Flatpak under its
+  own name. Target: 4–6 months.
+- **D5 Repository model — fork of N++ with a `linux` branch**, `platform/` kept strictly additive, and a
+  CI job that reports upstream merge-conflict surface on every release.
+
+### Still open at P0
+
+- **D6 `wchar_t` policy** — `char16_t` seam vs UTF-32 (`wchar_t` on Linux) internally. Decide before P1
+  starts; it touches every file.
+- **D7 Dock container** — custom container vs `libpanel`/`libadwaita` (tear-off tabs need custom code
+  either way).
+- **D8 Plugin policy for post-v1** — native `npp-linux` ABI + curated compat vs no plugins at all.
+  An out-of-process Wine host defeats the purpose; keep it only as a data-migration aid.
+  Mechanics and tiers in §4 P6. **Not blocking:** what *is* blocking is the P1 hook — `npp_handle` and
+  message-shaped dispatch must exist from P1, because retrofitting them costs a second pass over the
+  whole message surface.
+
+---
+
+## 8. Immediate next actions
+
+1. `git init` here (`.gitignore` already excludes the 66 MB `upstream/` clone), commit this plan, then
+   add the fork remote and create the `linux` branch.
+2. Run **P0** as a throwaway spike in `spike/p0/`: CMake + `scintilla/gtk` + `lexilla` + a GTK window.
+   Timebox: 10 working days. No production code until the spike answers D2.
+3. While P0 runs, port `menuCmdID.h` + `Notepad_plus.rc` → GTK menu generator (read-only design, no risk).
+4. Then start P1 with `platform/` and a hard-failing `npp_compat.h`, and track the compile-error burn-down.
