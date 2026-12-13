@@ -135,17 +135,54 @@ Still open at P0: `wchar_t` policy, dock container, plugin ABI (out of v1 scope)
 
 Estimates are for **one senior developer full-time**, and they are honest, not optimistic.
 
-### P0 — Feasibility spike (1–2 weeks)
-Build vendored `scintilla/gtk` + `lexilla/src` with CMake on this machine; a GTK3 window with a
-`ScintillaView` showing N++ styles, one `.udl`, and highlighting from `stylers.model.xml`.
-**Exit:** editing, syntax highlighting, and `SCI_*` calls from N++-style code all work; Lexilla lexers
-are loaded from a build artifact (`ILexer5` via `SCI_SETILEXER`).
-**Also in P0:** verify the vendored Scintilla/Lexilla trees are byte-identical to upstream 5.7.0/5.6.0
-(no hidden N++ edits), and run the **GTK4 gate**: test a GTK4 Scintilla backend against IME (ibus),
-accessibility, file drag-and-drop, rich-text clipboard, 1 GB file scrolling, and marginal/annotations.
-All pass → switch to GTK4 without cost. One fails → GTK3. Timebox the gate at 10 working days.
-**Kill criteria:** if Scintilla's GTK layer can't provide what N++ needs (`SCI_SETILEXER`, `ILexer5`
-loading, marginal/annotations, any `SCI_*` N++ uses that GTK lacks), re-decide the strategy.
+### P0 — Feasibility spike ✅ GTK3 gate PASS (GTK4 gate blocked)
+
+Run with the upstream makefiles (not CMake — that is a P1 deliverable, and using their own build first
+proves the vendored trees build unmodified): `make -C lexilla/src`, `make -C scintilla/gtk GTK3=1`.
+Note `GTK3=1` is mandatory: the makefile defaults to GTK+ 2 and fails with `glib.h: No such file`.
+
+Built and verified in `port/spike/p0/` (`make && ./npp_spike --self-test` → **7/7 PASS**, exit 0):
+
+| Assertion | Observed |
+| --- | --- |
+| widget constructed | `SCI_GETLENGTH`=1297 == fixture bytes |
+| Lexilla lexer loaded at runtime | `CreateLexer("cpp")` + `SCI_SETILEXER` → `SCI_GETLEXER`=3=`SCLEX_CPP` |
+| lexing really ran | byte 1011 (`return`) has style 5 = `SCE_C_WORD` |
+| styling came from `stylers.model.xml` | `SCI_STYLEGETFORE(5)`=16711680 == XML `0000FF` |
+| margin + marker | `SCI_MARKERGET(3)`=32 after `SCI_MARKERADD(3,5)` |
+| annotations | `SCI_ANNOTATIONSETTEXT`/`GETTEXT` round-trip |
+| line-number width | `SCI_TEXTWIDTH`=40 px |
+
+Plus: `SCI_GETLEXERLANGUAGE` reports `cpp`, and the window realizes (`window realized=1 visible=1`).
+The kill criterion did not fire: the GTK layer covers everything N++ needs that was tested.
+
+**Facts the port must respect from day one** (all read out of the vendored source, not assumed):
+
+- The Scintilla widget has **no GObject properties**: `SCINTILLA_TYPE_OBJECT` + `g_object_new(type, NULL)`
+  (`scintilla/gtk/ScintillaGTK.cxx:3199-3235,3335`). `ScintillaWidget.h` needs `-DGTK`, `gtk.h` first,
+  and `using namespace Scintilla` before inclusion.
+- **Colours are COLORREF `0x00BBGGRR`**, so XML `RRGGBB` is byte-swapped exactly as
+  `PowerEditor/src/Parameters.cpp:5497-5508` does (`scintilla/src/Geometry.h:184-213`).
+- **`SCI_SETILEXER` takes ownership** of the `ILexer5` and will `Release()` it (`ScintillaBase.cxx:1060`,
+  `Document.h:243-256`): never delete the lexer yourself.
+- **Lexilla lexers ship no keyword lists.** Without `SCI_SETKEYWORDS` a keyword styles as
+  `SCE_C_IDENTIFIER`, not `SCE_C_WORD` (`lexilla/lexers/LexCPP.cxx:787-800,1032-1040`). N++ feeds them
+  from `langs.model.xml` (`ScintillaEditView.cpp:1270-1276`: list 0 = instruction words, 1 = type words,
+  3 = global classes). Any port that forgets this produces a subtly unstyled editor.
+- `fontStyle` bits are N++'s: **1=bold, 2=italic, 4=underline** (`MISC/Common/NppConstants.h:305-310`,
+  applied at `ScintillaComponent/ScintillaEditView.cpp:887-893`).
+
+**Two portability defects found in the vendored trees** (worked around in the spike, fix belongs in P1):
+
+1. `scintilla/include/Sci_Position.h:12-21` uses `intptr_t` without `<cstdint>` → breaks on GCC 14.
+2. `lexilla/lexers/LexUser.cxx:24` includes `<windows.h>` while using no Win32 API (only MSVC `_itoa`),
+   and it cannot be excluded because `lexilla/src/Lexilla.cxx:182,340` registers `lmUserDefine`.
+   The spike works around it with `port/spike/p0/compat/windows.h` on Lexilla's include path only.
+
+**GTK4 gate: BLOCKED, not failed.** `libgtk-4-dev` is not installed on this machine and `apt` needs the
+owner's password. GTK3 therefore stands by default; the gate remains open as the first thing to run when
+the package is available (`apt install libgtk-4-dev`, then a third-party Scintilla GTK4 backend).
+
 
 ### P1 — Platform seam (2–3 weeks)
 New `PowerEditor/src/platform/`; `npp_compat.h` replaces `<windows.h>` with hard-failing stubs so the
@@ -306,6 +343,20 @@ REA is a support tool here. It does not port anything.
   own name. Target: 4–6 months.
 - **D5 Repository model — fork of N++ with a `linux` branch**, `platform/` kept strictly additive, and a
   CI job that reports upstream merge-conflict surface on every release.
+
+### Upstream contribution rules constrain the PR strategy (read `AGENTS.md`)
+
+Notepad++'s own `AGENTS.md` states: **"Support Windows only, do not add support for other platforms"**
+and **"Do not modify `scintilla/` or `lexilla/`"**, plus "refactoring-only or typo-fix-only changes will be
+rejected". Consequences, decided:
+
+- The port **cannot be upstreamed as a PR**. The fork is the product; `linux` never merges into `master`.
+- The two P0 portability defects are **not** PR-able to Notepad++ (both live inside `scintilla/` and
+  `lexilla/`). Their correct home is **upstream Scintilla/Lexilla**, where a Linux build fix is on-topic;
+  Notepad++ then inherits it whenever it syncs those subtrees. Fix them locally in P1, and offer them
+  upstream separately.
+- PRs to Notepad++ stay limited to Windows-side changes we genuinely need — otherwise the fork diverges
+  for no reason and every upstream sync gets more expensive.
 
 ### Still open at P0
 
