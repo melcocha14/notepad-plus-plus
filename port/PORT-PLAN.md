@@ -224,6 +224,37 @@ re-editing 885 call sites plus every plugin-facing signature. Cost now: hours. C
 **Exit:** `NppIO`, `Buffer`, `Parameters`, `Utf8_16`, `EncodingMapper`, `localization` compile and pass
 file-level round-trips without any Win32 header. Burn-down metric = compile errors per module.
 
+**Measured baseline (first burn-down, `port/tools/win32-burndown.sh`, 124 TUs):**
+
+| Module | Files | With ≥1 marker | `npp-port:` markers |
+| --- | --- | --- | --- |
+| `WinControls` | 53 | 51 | **1,389** (59% of all) |
+| `ScintillaComponent` | 13 | 12 | 381 |
+| root files (`Notepad_plus`, `NppCommands`, `winmain`…) | 15 | 9 | 298 |
+| `MISC` | 14 | 11 | 275 |
+| `DarkMode` | 1 | 1 | 12 |
+| `uchardet` (26), `pugixml`, `platform` (new) | 28 | 0 | **0** |
+| **Total** | **124** | **84** | **2,355** |
+
+Read that table with its two caveats, both emitted by the tool itself:
+
+1. **2,355 is a lower bound.** Nine files — `Notepad_plus.cpp`, `NppBigSwitch.cpp`, `NppCommands.cpp`,
+   `Parameters.cpp`, `FindReplaceDlg.cpp`, `preferenceDlg.cpp`, `NppDarkMode.cpp` and two more — hit the
+   `-fmax-errors=400` cap from their **headers alone**, so the compiler never parses their bodies and
+   reports 0 markers for the most coupled files in the tree.
+2. **The counter only sees calls it can name.** 87 further files fail on undeclared Windows *constants*
+   (`WM_USER` 513, `USER_DEFAULT_SCREEN_DPI` 382, `TB_SETIMAGELIST` 276, `CP_UTF8` 226, `MB_OK` 151), which
+   is coupling the marker deliberately does not count; and APIs resolved at run time via `GetProcAddress`
+   (`dpiManagerV2.cpp`, `DarkMode/DarkMode.cpp`) are invisible to it entirely.
+
+The actionable shape is still unambiguous and matches §1: **`WinControls` is 59% of the measurable surface
+and 51 of its 53 files are coupled**, so the widget layer is the port. The 29 already-clean TUs
+(`uchardet`, `pugixml`, the new `platform/`) are the portable core the port builds on, not work remaining.
+
+Two include directories the MSVC project declares do not exist on disk: `PowerEditor/src/MISC/SysMsg` and
+`PowerEditor/src/Win32Explr`. Resolve those before trusting a per-file error count in the modules that
+include them.
+
 ### P2 — Editor core (3–5 weeks)
 `ScintillaEditView` (4,986) → adapter over `ScintillaView`; `DocTabView` → `GtkNotebook`; doc model,
 autosave thread, session save/restore (`session.xml` stays compatible), encoding detection (uchardet is

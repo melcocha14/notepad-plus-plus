@@ -14,9 +14,33 @@ exercise the module standalone.
 | File | Purpose |
 | --- | --- |
 | `t_unicode.cpp` | the test binary: 26 cases, PASS/FAIL per case, exit code 1 on any failure |
+| `t_compat_seam.sh` | the test script for the Win32 compatibility seam: 7 cases, PASS/FAIL per case, exit code 1 on any failure |
 | `Makefile` | builds `t_unicode` (normal and sanitizer flavours) |
 | `compile_flags.txt` | include path for clangd/LSP |
 | `.gitignore` | keeps the build artefacts out of the repository |
+
+## The Win32 compatibility seam — `t_compat_seam.sh`
+
+```sh
+bash port/tests/t_compat_seam.sh
+```
+
+The seam (`PowerEditor/src/platform/npp_compat.h`) replaces `<windows.h>` on Linux and
+turns every Win32 call into a compile error whose message starts with the fixed
+prefix `npp-port:`. The script proves that property:
+
+| Case | What it proves |
+| --- | --- |
+| `case 1` | a translation unit that calls `CreateWindowExW` **fails** to compile and the output contains `npp-port: CreateWindowExW` |
+| `case 1b` | the ANSI spelling `CreateWindowEx` fails too — the seam covers the API, not one spelling of it |
+| `case 1c` | an undeclared `WM_*` constant is reported as an undeclared identifier (the seam deliberately does not define the constants) |
+| `case 2` | a translation unit that includes the seam and uses only portable code compiles with exit code 0 |
+| `case 3` | `#include <windows.h>` with the shim directory on the include path resolves to the seam (`HWND` is usable) |
+| `case 3b` | without the shim on the include path, `<windows.h>` does **not** resolve — so the shim is what makes it work |
+| `case 4` | the seam is safe to include twice |
+
+The scratch files live in a fresh temporary directory outside the repository and are
+removed when the script ends.
 
 ## Build and run
 
