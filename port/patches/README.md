@@ -61,13 +61,19 @@ exact match that beats the `int` overload from the namespace. The inner call the
 
 **Honesty note — read this before calling it verified:** (b) is a defect by C++ lookup rules, but it was
 **not reproduced at runtime**. Reaching it needs a fully configured UDL (number tokens and separators feed
-`IsNumber`), and the spike's fixture does not get there; two attempts with a minimal UDL configuration both
+`IsNumber`), and the spike's fixture does not get there. Two attempts with a minimal UDL configuration both
 tokenised cleanly, and GCC's `-Winfinite-recursion` does not flag it because the recursion sits behind a
 `&&` short-circuit. Removing a function whose only reachable effect is infinite recursion is safe, but the
 change is *reasoned*, not *proven* by a failing-then-passing test. Do not describe it as reproduced.
 
-Assertion 8 in `port/spike/p0` covers the UDL lexer loading and colourising (lexer id `SCLEX_USER`, a
-defined style after `SCI_COLOURISE`). It does **not** exercise the deleted recursion path.
+**Why those attempts failed (native review, lineage `review-b7729f92616a8dee`):** the spike sent
+`SCI_SETPROPERTY` *before* `SCI_SETILEXER`, and properties reach the lexer that is installed at the time, so
+the UDL was never configured at all. The ordering is fixed and assertion 8c now proves a property reaches
+the installed UDL lexer, which is the check that would have caught it. The recursion path itself is still
+not covered (assertion 8d is labelled a smoke check): covering it needs a UDL with number tokens and
+separators, which is real work in P4 where the UDL engine is ported. The review also flagged that the old
+`style >= 0` condition was vacuous (`SCI_GETSTYLEAT` is non-negative for every normal result); that
+assertion is gone.
 
 **Upstream target: Notepad++, not Lexilla.** `lexilla/lexers/LexUser.cxx` does not exist in upstream
 Lexilla 5.6.0 — no `LexUser.obj` in `lexilla.mak`, no `SCLEX_USER` in `SciLexer.h`. Notepad++ added the UDL

@@ -294,42 +294,63 @@ int runSelfTest(const Options& options)
 		"7 SCI_TEXTWIDTH(STYLE_LINENUMBER, \"_9999\") > 0",
 		"width=" + std::to_string(width) + " pixels");
 
-	// 8 - the Notepad++ "user" (UDL) lexer tokenizes without crashing.
-	// lexilla/lexers/LexUser.cxx defines IsADigit(char) as a call to itself, so a UDL
-	// configuration that reaches the number-detection path recurses instead of checking
-	// the character. A UDL must therefore be configured (properties + keywords) before
-	// the lexer is created, otherwise LexUser early-outs and the path is never reached.
+	// 8 - the Notepad++ "user" (UDL) lexer loads and tokenizes a configured UDL.
+	//
+	// ORDER MATTERS (review finding R4): SCI_SETPROPERTY reaches the *currently installed*
+	// lexer, so properties set before SCI_SETILEXER land on the previous lexer and the UDL
+	// is never configured. Install the lexer first, then configure it.
+	//
+	// SCOPE, stated honestly (review findings R3 and R4): this is a load-and-colourise smoke
+	// check. SCI_GETSTYLEAT is non-negative for every normal result, so it cannot prove that
+	// colourisation happened, and it does NOT exercise the IsNumber/IsADigit path that the
+	// self-recursive helper removal fixed: that needs a fully configured numeric UDL, which
+	// this fixture does not build. See port/patches/README.md, which says the same.
 	{
-		const char *properties[][2] = {
-			{"userDefine.1.desc", "SpikeUDL"},
-			{"userDefine.1.ext", "spiketxt"},
-			{"userDefine.1.keywords", "0"},
-			{"userDefine.1.words", "3"},
-			{"userDefine.1.comment", ""},
-			{"userDefine.1.number", ""},
-		};
-		for (const auto &property : properties)
-		{
-			send(sci, SCI_SETPROPERTY, static_cast<long long>(reinterpret_cast<intptr_t>(property[0])),
-				static_cast<long long>(reinterpret_cast<intptr_t>(property[1])));
-		}
 		ILexer5 *userLexer = CreateLexer("user");
 		check(userLexer != nullptr,
-			"8 CreateLexer(\"user\") returns the Notepad++ UDL lexer",
+			"8a CreateLexer(\"user\") returns the Notepad++ UDL lexer",
 			userLexer != nullptr ? "non-null" : "null");
 		if (userLexer != nullptr)
 		{
 			send(sci, SCI_SETILEXER, 0, static_cast<long long>(reinterpret_cast<intptr_t>(userLexer)));
 			const long long userLexerId = send(sci, SCI_GETLEXER, 0, 0);
-			// Tokens that walk the number-detection path (IsNumber -> IsADigit).
+			check(userLexerId == SCLEX_USER,
+				"8b the UDL lexer is the installed one",
+				"SCI_GETLEXER=" + std::to_string(userLexerId) + " (SCLEX_USER=" + std::to_string(SCLEX_USER) + ")");
+
+			// Now that the UDL lexer is installed, its properties reach it.
+			const char *properties[][2] = {
+				{"userDefine.1.desc", "SpikeUDL"},
+				{"userDefine.1.ext", "spiketxt"},
+				{"userDefine.1.keywords", "0"},
+				{"userDefine.1.words", "3"},
+				{"userDefine.1.comment", ""},
+				{"userDefine.1.number", ""},
+			};
+			for (const auto &property : properties)
+			{
+				send(sci, SCI_SETPROPERTY, static_cast<long long>(reinterpret_cast<intptr_t>(property[0])),
+					static_cast<long long>(reinterpret_cast<intptr_t>(property[1])));
+			}
+			char propertyValue[64] = {};
+			const long long propertyLength = send(sci, SCI_GETPROPERTY, static_cast<long long>(reinterpret_cast<intptr_t>("userDefine.1.desc")),
+				static_cast<long long>(reinterpret_cast<intptr_t>(propertyValue)));
+			check(propertyLength == 8 && std::string(propertyValue) == "SpikeUDL",
+				"8c a UDL property set after SCI_SETILEXER is visible to the installed lexer",
+				"SCI_GETPROPERTY(\"userDefine.1.desc\")=\"" + std::string(propertyValue) + "\" (length " +
+					std::to_string(propertyLength) + ", expected 8)");
+
+			// Smoke check: a configured UDL tokenizes without crashing. Numeric tokens are
+			// present because the recursion lived on the number path, but reaching it is not
+			// guaranteed by this fixture.
 			const std::string udlText = "SpikeUDL 12345 0x1f 12.5 -7 abc123\n";
 			send(sci, SCI_SETTEXT, 0, static_cast<long long>(reinterpret_cast<intptr_t>(udlText.c_str())));
 			send(sci, SCI_COLOURISE, 0, -1);
-			const long long userStyle = send(sci, SCI_GETSTYLEAT, 3, 0);
-			check(userLexerId == SCLEX_USER && userStyle >= 0,
-				"8 Notepad++ user (UDL) lexer tokenizes a configured UDL without crashing",
-				"SCI_GETLEXER=" + std::to_string(userLexerId) + " (SCLEX_USER=" + std::to_string(SCLEX_USER) +
-					"), SCI_GETSTYLEAT=3=" + std::to_string(userStyle) + " after SCI_COLOURISE");
+			const long long characterCount = send(sci, SCI_GETLENGTH, 0, 0);
+			check(characterCount == static_cast<long long>(udlText.size()),
+				"8d a configured UDL tokenizes without crashing (smoke check, not recursion coverage)",
+				"SCI_GETLENGTH=" + std::to_string(characterCount) + " after SCI_COLOURISE, expected " +
+					std::to_string(udlText.size()));
 		}
 	}
 
