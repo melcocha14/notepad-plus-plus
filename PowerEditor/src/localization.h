@@ -25,6 +25,30 @@
 
 #include "NppXml.h"
 
+#ifndef _WIN32
+// Linux port: <windows.h> above resolves to the build seam
+// (platform/compat/windows.h -> platform/npp_compat.h), which supplies the
+// HWND/HMENU/MENUITEMINFO types the signatures below use but deliberately does
+// not define the Win32 code-page constant. The Windows SDK value of CP_UTF8 is
+// 65001; keep in sync when the seam starts to define it. The guarded #define
+// follows the Utf8_16.h precedent for values the seam intentionally omits.
+#ifndef CP_UTF8
+#define CP_UTF8 65001
+#endif
+
+// KNOWN LIMIT: Common.h (which declares string2wstring/wstring2string in the
+// Windows build) is not includable under the seam yet -- it needs CP_UTF8,
+// COINIT_*/RPC_E_CHANGED_MODE and calls the marked CoInitializeEx/CoUninitialize.
+// The two declarations below are copied from MISC/Common/Common.h:47-48 with the
+// same spellings and default value, so this module compiles on its own. They are
+// declarations only: the definitions stay in Common.cpp (their portable branches,
+// commit 86c654829), so a future Linux link that includes Common.h too gains no
+// duplicate symbols. Once Common.h becomes includable on Linux, drop this block
+// in favour of including it.
+std::wstring string2wstring(const std::string& rString, UINT codepage = CP_UTF8);
+std::string wstring2string(const std::wstring& rwString, UINT codepage = CP_UTF8);
+#endif
+
 class FindReplaceDlg;
 class PreferenceDlg;
 class ShortcutMapper;

@@ -96,3 +96,50 @@ clean: t_utf8_16_clean
 .PHONY: t_utf8_16_clean
 t_utf8_16_clean:
 	rm -f $(UTF816_TARGET) $(UTF816_TARGET)_asan
+
+# ---------------------------------------------------------------------------
+# t_localization — standalone harness for the native-lang speaker
+# (PowerEditor/src/localization.{h,cpp}). Appended below the original rules;
+# the original targets above are extended by extra prerequisites, not
+# rewritten.
+# ---------------------------------------------------------------------------
+
+LOCALIZATION_TARGET := t_localization
+LOCALIZATION_SOURCES := t_localization.cpp $(SRC_DIR)/localization.cpp \
+	$(PLATFORM_DIR)/npp_unicode.cpp
+LOCALIZATION_HEADERS := $(SRC_DIR)/localization.h $(SRC_DIR)/NppXml.h
+
+# Extra include paths for this target: -I$(SRC_DIR)/pugixml for
+# <pugixml.hpp>, -I$(SRC_DIR)/ScintillaComponent for UserDefineResource.h,
+# and -I$(SRC_DIR)/platform/compat so that the
+# #include <windows.h> inside localization.h resolves to the seam.
+CXXFLAGS += -I$(SRC_DIR)/pugixml -I$(SRC_DIR)/ScintillaComponent -I$(SRC_DIR)/platform/compat
+
+# -std=c++20: NppXml.h uses C++20 concepts requires-clauses; the Windows
+# product is built at the same standard (LanguageStandard stdcpp20 in
+# notepadPlus.Cpp.props). The -std=c++17 from CXXFLAGS above must not win,
+# so it is filtered out of this target's command line.
+LOCALIZATION_CXXFLAGS := -std=c++20 $(filter-out -std=c++17,$(CXXFLAGS))
+
+$(LOCALIZATION_TARGET): $(LOCALIZATION_SOURCES) $(LOCALIZATION_HEADERS)
+	$(CXX) $(LOCALIZATION_CXXFLAGS) $(LOCALIZATION_SOURCES) -o $@
+
+.PHONY: t_localization_run t_localization_sanitize_run
+
+t_localization_run: $(LOCALIZATION_TARGET)
+	./$(LOCALIZATION_TARGET)
+
+$(LOCALIZATION_TARGET)_asan: $(LOCALIZATION_SOURCES) $(LOCALIZATION_HEADERS)
+	$(CXX) $(LOCALIZATION_CXXFLAGS) -g -fsanitize=address,undefined -fno-omit-frame-pointer $(LOCALIZATION_SOURCES) -o $@
+
+t_localization_sanitize_run: $(LOCALIZATION_TARGET)_asan
+	./$(LOCALIZATION_TARGET)_asan
+
+all: $(LOCALIZATION_TARGET)
+test: t_localization_run
+sanitize: t_localization_sanitize_run
+clean: t_localization_clean
+
+.PHONY: t_localization_clean
+t_localization_clean:
+	rm -f $(LOCALIZATION_TARGET) $(LOCALIZATION_TARGET)_asan

@@ -17,7 +17,9 @@
 
 #include "localization.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <cstring>
 #include <cwchar>
@@ -25,18 +27,76 @@
 #include <string>
 #include <vector>
 
+// Linux port: the headers wrapped in #ifdef _WIN32 below are the Windows
+// GUI/config headers this translation unit used to pull in for the dialog- and
+// menu-localization functions. Under the seam they are not compilable (they
+// drag in WinControls, NppConstants.h's WM_USER, the marked CoInitializeEx in
+// Common.h, NppParameters, ...). What the portable functions need is provided
+// by localization.h's Linux block (string2wstring/wstring2string, CP_UTF8) and
+// by the seam itself; see the individual #ifdef _WIN32 bodies and their #else
+// Linux branches below.
+#ifdef _WIN32
 #include "Common.h"
 #include "FindReplaceDlg.h"
 #include "NppDarkMode.h"
+#endif
 #include "NppXml.h"
+#ifdef _WIN32
 #include "Parameters.h"
 #include "UserDefineDialog.h"
+#endif
+// Portable: plain #define tables, no Windows SDK dependency.
 #include "UserDefineResource.h"
+#ifdef _WIN32
 #include "Window.h"
+#endif
 #include "menuCmdID.h"
+#ifdef _WIN32
 #include "pluginsAdmin.h"
 #include "preferenceDlg.h"
+#endif
 #include "resource.h"
+
+#ifndef _WIN32
+// ---------------------------------------------------------------------------
+// Linux port: seam completion for the localization module.
+//
+// What is portable and what is not:
+//   * Everything that only walks the native-lang XML (NppXml/pugixml) and
+//     converts the result to std::wstring compiles and works on Linux:
+//     init(), getSubMenuEntryName(), getNativeLangMenuString(),
+//     getShortcutNameString(), both getLocalizedStrFromID() overloads,
+//     getShortcutMapperLangStr(), searchDlgNode(), getDoSaveOrNotStrings(),
+//     getMsgBoxLang(), getDlgLangMenuStr(), getCmdLangStr(),
+//     getProjectPanelLangMenuStr(), getAttrNameStr(), getAttrNameByIdStr(),
+//     getAlternativeNameFromTabContextMenu(), and the title-extraction part
+//     of changeDlgLang(). That is the data the module owns; it is pinned by
+//     port/tests/t_localization.cpp.
+//   * Everything that touches a Win32 menu/dialog control (GetMenuString,
+//     ModifyMenu, SetMenuItemInfo, GetSubMenu, GetMenuItemID, GetDlgItem,
+//     SetWindowText, SendMessage with CB_*, GetClassNameW, GetWindowLongPtrW)
+//     has no Linux replacement yet because no menu/dialog widget exists: the
+//     Windows bodies stay byte-identical inside #ifdef _WIN32 and their Linux
+//     branches are documented no-ops -- or, where an out-parameter or a
+//     return value has a portable meaning, they do only the XML-observable
+//     part. Nothing is invented: no fake menu text, no fake dialog text, no
+//     fake message box.
+//   * NppParameters/NppDarkMode and the dialog classes (FindReplaceDlg,
+//     PreferenceDlg, PluginsAdminDlg, UserDefineDialog) are not includable
+//     under the seam; the functions that would hand them translated strings
+//     stay no-ops on Linux until the Parameters/GUI adoptions happen.
+// ---------------------------------------------------------------------------
+#include <algorithm>  // std::remove: the '&' cleanup, as in the Windows body
+#include <strings.h>  // strcasecmp: POSIX replacement of the marked _stricmp
+
+// Win32 result value the Windows body gets back from the message box. The
+// seam deliberately does not define the IDC_* constants; this is the SDK
+// value (IDCANCEL = 2), needed by the Linux branch of messageBox() below.
+// Keep in sync when the seam starts to define it.
+#ifndef IDCANCEL
+#define IDCANCEL 2
+#endif
+#endif
 
 static constexpr MenuPosition g_menuFolderPositions[]{
 //==============================================
@@ -170,7 +230,15 @@ void NativeLangSpeaker::init(NppXml::Document nativeLangDocRoot, bool loadIfEngl
 				// get original file name (defined by Notpad++) from the attribute
 				_fileName = NppXml::attribute(_nativeLang, "filename");
 
+#ifdef _WIN32
 				if (!loadIfEnglish && _fileName && _stricmp("english.xml", _fileName) == 0)
+#else
+				// Linux port: _stricmp() is a marked Win32 CRT function; the two
+				// compared strings are pure-ASCII file names, so the POSIX
+				// case-insensitive strcasecmp() (same replacement EncodingMapper.cpp
+				// uses) is faithful here.
+				if (!loadIfEnglish && _fileName && strcasecmp("english.xml", _fileName) == 0)
+#endif
 				{
 					_nativeLang = {};
 				}
@@ -342,6 +410,7 @@ std::wstring NativeLangSpeaker::getLocalizedStrFromID(const char* strID, const s
 // If string not found, get string from menu, then put it into map for the next use.
 void NativeLangSpeaker::getMainMenuEntryName(std::wstring& dest, HMENU hMenu, const char* menuId, const wchar_t* defaultDest)
 {
+#ifdef _WIN32
 	const auto iter = _shortcutMenuEntryNameMap.find(menuId);
 	if (iter == _shortcutMenuEntryNameMap.end())
 	{
@@ -372,11 +441,81 @@ void NativeLangSpeaker::getMainMenuEntryName(std::wstring& dest, HMENU hMenu, co
 	{
 		dest = iter->second;
 	}
+#else
+	// Linux port: the Windows body reads the (possibly translated) entry text
+	// out of the live menu with GetMenuString() and then strips every '&'
+	// from it. There is no menu widget on Linux yet, so the text is taken
+	// from the same XML that changeMenuLang() feeds the menu from: the
+	// <Menu><Main><Entries> <Item menuId="..."> entry. When the XML has no
+	// such entry, the caller's defaultDest -- the English menu text the
+	// Windows menu shows in that case -- is used instead. No fabricated
+	// data: the name is either the translated one this module would have
+	// written into the menu, or the English default the caller passes.
+	(void)hMenu;
+
+	const auto iter = _shortcutMenuEntryNameMap.find(menuId);
+	if (iter == _shortcutMenuEntryNameMap.end())
+	{
+		const MenuPosition& menuPos = MenuPosition::getMenuPosition(menuId);
+		if (menuPos._x != -1 && menuPos._y == -1 && menuPos._z == -1)
+		{
+			std::wstring entryName;
+			if (_nativeLang)
+			{
+				NppXml::Element mainMenu = NppXml::firstChildElement(_nativeLang, "Menu");
+				if (mainMenu)
+				{
+					mainMenu = NppXml::firstChildElement(mainMenu, "Main");
+					NppXml::Element entriesRoot = NppXml::firstChildElement(mainMenu, "Entries");
+					if (entriesRoot)
+					{
+						for (NppXml::Element childNode = NppXml::firstChildElement(entriesRoot, "Item");
+							childNode;
+							childNode = NppXml::nextSiblingElement(childNode, "Item"))
+						{
+							const char* idName = NppXml::attribute(childNode, "menuId");
+							if (idName && std::strcmp(idName, menuId) == 0)
+							{
+								const char* name = NppXml::attribute(childNode, "name");
+								if (name)
+									entryName = string2wstring(name, _nativeLangEncoding);
+								break;
+							}
+						}
+					}
+				}
+			}
+			if (entryName.empty())
+				entryName = defaultDest;
+
+			dest = entryName;
+			dest.erase(std::remove(dest.begin(), dest.end(), '&'), dest.end());
+			_shortcutMenuEntryNameMap[menuId] = dest;
+		}
+		else
+		{
+			if (strcmp(menuId, "about") == 0)
+			{
+				dest = getShortcutMapperLangStr("AboutCategory", defaultDest);
+			}
+			else
+			{
+				_shortcutMenuEntryNameMap[menuId] = defaultDest;
+				dest = defaultDest;
+			}
+		}
+	}
+	else
+	{
+		dest = iter->second;
+	}
+#endif
 }
 
 
 void NativeLangSpeaker::changeMenuLang(HMENU menuHandle) const
 {
+#ifdef _WIN32
 	if (nullptr == _nativeLang)
 		return;
 
@@ -472,6 +611,10 @@ void NativeLangSpeaker::changeMenuLang(HMENU menuHandle) const
 		const wchar_t* nameW = wmc.char2wchar(name, _nativeLangEncoding);
 		::ModifyMenu(hMenu, pos, MF_BYPOSITION, 0, nameW);
 	}
+#else
+	// Linux port: the Windows body rewrites the text of a real Win32 menu (ModifyMenu/SetMenuItemInfo/GetSubMenu). There is no menu widget on Linux yet, so there is nothing to translate and nothing to touch; returning without any side effect is the honest behaviour. When the GTK menu layer exists this function needs the same treatment as getMainMenuEntryName() (read the names from the native-lang XML this module owns).
+	(void)menuHandle;
+#endif
 }
 
 
@@ -492,6 +635,7 @@ static constexpr int tabCmSubMenuEntryPos[]{
 
 void NativeLangSpeaker::changeLangTabContextMenu(HMENU hCM) const
 {
+#ifdef _WIN32
 	if (_nativeLang)
 	{
 		NppXml::Element tabBarMenu = NppXml::firstChildElement(_nativeLang, "Menu");
@@ -538,6 +682,10 @@ void NativeLangSpeaker::changeLangTabContextMenu(HMENU hCM) const
 			}
 		}
 	}
+#else
+	// Linux port: the Windows body rewrites the text of a real Win32 menu (ModifyMenu/SetMenuItemInfo/GetSubMenu). There is no menu widget on Linux yet, so there is nothing to translate and nothing to touch; returning without any side effect is the honest behaviour. When the GTK menu layer exists this function needs the same treatment as getMainMenuEntryName() (read the names from the native-lang XML this module owns).
+	(void)hCM;
+#endif
 }
 
 void NativeLangSpeaker::getAlternativeNameFromTabContextMenu(std::wstring& output, int cmdID, bool isAlternative, const std::wstring& defaultValue) const
@@ -559,8 +707,16 @@ void NativeLangSpeaker::getAlternativeNameFromTabContextMenu(std::wstring& outpu
 						const char* pName = NppXml::attribute(childNode, isAlternative ? "alternativeName" : "name");
 						if (pName)
 						{
+#ifdef _WIN32
 							WcharMbcsConvertor& wmc = WcharMbcsConvertor::getInstance();
 							output = wmc.char2wchar(pName, _nativeLangEncoding);
+#else
+							// Linux port: WcharMbcsConvertor::char2wchar() lives in the
+							// not-yet-portable Common.cpp; for a UTF-8 source the same
+							// result comes from string2wstring() (Common.cpp's portable
+							// branch).
+							output = string2wstring(pName, _nativeLangEncoding);
+#endif
 							return;
 						}
 					}
@@ -573,6 +729,7 @@ void NativeLangSpeaker::getAlternativeNameFromTabContextMenu(std::wstring& outpu
 
 void NativeLangSpeaker::changeLangTabDropContextMenu(HMENU hCM) const
 {
+#ifdef _WIN32
 	const int POS_GO2VIEW = 0;
 	const int POS_CLONE2VIEW = 1;
 
@@ -614,10 +771,15 @@ void NativeLangSpeaker::changeLangTabDropContextMenu(HMENU hCM) const
 			::ModifyMenu(hCM, POS_CLONE2VIEW, MF_BYPOSITION | MF_STRING, cmdID, cloneToViewG);
 		}
 	}
+#else
+	// Linux port: the Windows body rewrites the text of a real Win32 menu (ModifyMenu/SetMenuItemInfo/GetSubMenu). There is no menu widget on Linux yet, so there is nothing to translate and nothing to touch; returning without any side effect is the honest behaviour. When the GTK menu layer exists this function needs the same treatment as getMainMenuEntryName() (read the names from the native-lang XML this module owns).
+	(void)hCM;
+#endif
 }
 
 void NativeLangSpeaker::changeLangTrayIconContexMenu(HMENU hCM) const
 {
+#ifdef _WIN32
 	if (!_nativeLang) return;
 
 	NppXml::Element tryIconMenu = NppXml::firstChildElement(_nativeLang, "Menu");
@@ -640,10 +802,15 @@ void NativeLangSpeaker::changeLangTrayIconContexMenu(HMENU hCM) const
 			::ModifyMenu(hCM, id, MF_BYCOMMAND, id, nameW);
 		}
 	}
+#else
+	// Linux port: the Windows body rewrites the text of a real Win32 menu (ModifyMenu/SetMenuItemInfo/GetSubMenu). There is no menu widget on Linux yet, so there is nothing to translate and nothing to touch; returning without any side effect is the honest behaviour. When the GTK menu layer exists this function needs the same treatment as getMainMenuEntryName() (read the names from the native-lang XML this module owns).
+	(void)hCM;
+#endif
 }
 
 void NativeLangSpeaker::changeConfigLang(HWND hDlg) const
 {
+#ifdef _WIN32
 	if (nullptr == _nativeLang)
 		return;
 
@@ -700,11 +867,16 @@ void NativeLangSpeaker::changeConfigLang(HWND hDlg) const
 			}
 		}
 	}
+#else
+	// Linux port: the Windows body rewrites the text of a real Win32 dialog and its child controls (SetWindowText/GetDlgItem). No dialog window exists on Linux yet, so there is nothing to translate and nothing to touch; returning without any side effect is the honest behaviour.
+	(void)hDlg;
+#endif
 }
 
 
 void NativeLangSpeaker::changeStyleCtrlsLang(HWND hDlg, int* idArray, const char** translatedText)
 {
+#ifdef _WIN32
 	static constexpr int iColorStyle = 0;
 	static constexpr int iUnderline = 8;
 
@@ -723,10 +895,17 @@ void NativeLangSpeaker::changeStyleCtrlsLang(HWND hDlg, int* idArray, const char
 			}
 		}
 	}
+#else
+	// Linux port: the Windows body rewrites the text of a real Win32 dialog and its child controls (SetWindowText/GetDlgItem). No dialog window exists on Linux yet, so there is nothing to translate and nothing to touch; returning without any side effect is the honest behaviour.
+	(void)hDlg;
+	(void)idArray;
+	(void)translatedText;
+#endif
 }
 
 void NativeLangSpeaker::changeUserDefineLangPopupDlg(HWND hDlg) const
 {
+#ifdef _WIN32
 	if (!_nativeLang) return;
 
 	NppXml::Element userDefineDlgNode = NppXml::firstChildElement(_nativeLang, "Dialog");
@@ -763,10 +942,15 @@ void NativeLangSpeaker::changeUserDefineLangPopupDlg(HWND hDlg) const
 			}
 		}
 	}
+#else
+	// Linux port: the Windows body rewrites the text of a real Win32 dialog and its child controls (SetWindowText/GetDlgItem). No dialog window exists on Linux yet, so there is nothing to translate and nothing to touch; returning without any side effect is the honest behaviour.
+	(void)hDlg;
+#endif
 }
 
 void NativeLangSpeaker::changeUserDefineLang(UserDefineDialog* userDefineDlg) const
 {
+#ifdef _WIN32
 	if (!_nativeLang) return;
 
 	NppXml::Element userDefineDlgNode = NppXml::firstChildElement(_nativeLang, "Dialog");
@@ -859,10 +1043,15 @@ void NativeLangSpeaker::changeUserDefineLang(UserDefineDialog* userDefineDlg) co
 	}
 
 	userDefineDlg->redraw();
+#else
+	// Linux port: the Windows body rewrites the text of a real Win32 dialog and its child controls (SetWindowText/GetDlgItem). No dialog window exists on Linux yet, so there is nothing to translate and nothing to touch; returning without any side effect is the honest behaviour.
+	(void)userDefineDlg;
+#endif
 }
 
 void NativeLangSpeaker::changeFindReplaceDlgLang(FindReplaceDlg& findReplaceDlg)
 {
+#ifdef _WIN32
 	if (_nativeLang)
 	{
 		NppXml::Element dlgNode = NppXml::firstChildElement(_nativeLang, "Dialog");
@@ -908,10 +1097,15 @@ void NativeLangSpeaker::changeFindReplaceDlgLang(FindReplaceDlg& findReplaceDlg)
 		}
 	}
 	changeDlgLang(findReplaceDlg.getHSelf(), "Find");
+#else
+	// Linux port: the Windows body rewrites the text of a real Win32 dialog and its child controls (SetWindowText/GetDlgItem). No dialog window exists on Linux yet, so there is nothing to translate and nothing to touch; returning without any side effect is the honest behaviour. It would also hand the translated tab titles to NppParameters, which is not includable under the seam yet.
+	(void)&findReplaceDlg;
+#endif
 }
 
 void NativeLangSpeaker::changePluginsAdminDlgLang(PluginsAdminDlg& pluginsAdminDlg)
 {
+#ifdef _WIN32
 	if (_nativeLang)
 	{
 		NppXml::Element dlgNode = NppXml::firstChildElement(_nativeLang, "Dialog");
@@ -978,10 +1172,15 @@ void NativeLangSpeaker::changePluginsAdminDlgLang(PluginsAdminDlg& pluginsAdminD
 			changeDlgLang(pluginsAdminDlg.getHSelf(), "PluginsAdminDlg");
 		}
 	}
+#else
+	// Linux port: the Windows body rewrites the text of a real Win32 dialog and its child controls (SetWindowText/GetDlgItem). No dialog window exists on Linux yet, so there is nothing to translate and nothing to touch; returning without any side effect is the honest behaviour.
+	(void)&pluginsAdminDlg;
+#endif
 }
 
 void NativeLangSpeaker::changePreferenceDlgLang(PreferenceDlg& preference) const
 {
+#ifdef _WIN32
 	auto currentSel = preference.getListSelectedIndex();
 	changeDlgLang(preference.getHSelf(), "Preference");
 
@@ -1158,6 +1357,10 @@ void NativeLangSpeaker::changePreferenceDlgLang(PreferenceDlg& preference) const
 	preference._darkModeSubDlg.destroyResetMenu();
 
 	preference.setListSelection(currentSel);
+#else
+	// Linux port: the Windows body rewrites the text of a real Win32 dialog and its child controls (SetWindowText/GetDlgItem). No dialog window exists on Linux yet, so there is nothing to translate and nothing to touch; returning without any side effect is the honest behaviour.
+	(void)&preference;
+#endif
 }
 
 std::wstring NativeLangSpeaker::getShortcutMapperLangStr(const char* nodeName, const wchar_t* defaultStr) const
@@ -1210,9 +1413,16 @@ bool NativeLangSpeaker::getDoSaveOrNotStrings(std::wstring& title, std::wstring&
 	const char* title2set = NppXml::attribute(dlgNode, "title");
 	if (!title2set || !title2set[0]) return false;
 
+#ifdef _WIN32
 	WcharMbcsConvertor& wmc = WcharMbcsConvertor::getInstance();
 	const wchar_t* titleW = wmc.char2wchar(title2set, _nativeLangEncoding);
 	title = titleW;
+#else
+	// Linux port: same conversion, done by string2wstring() (Common.cpp's
+	// portable branch) instead of the not-yet-portable
+	// WcharMbcsConvertor::char2wchar().
+	title = string2wstring(title2set, _nativeLangEncoding);
+#endif
 
 	for (NppXml::Element childNode = NppXml::firstChildElement(dlgNode, "Item");
 		childNode;
@@ -1224,8 +1434,12 @@ bool NativeLangSpeaker::getDoSaveOrNotStrings(std::wstring& title, std::wstring&
 		{
 			if (id == IDC_DOSAVEORNOTTEXT)
 			{
+#ifdef _WIN32
 				const wchar_t* msgW = wmc.char2wchar(name, _nativeLangEncoding);
 				msg = msgW;
+#else
+				msg = string2wstring(name, _nativeLangEncoding);
+#endif
 
 				return true;
 			}
@@ -1236,6 +1450,7 @@ bool NativeLangSpeaker::getDoSaveOrNotStrings(std::wstring& title, std::wstring&
 
 bool NativeLangSpeaker::changeDlgLang(HWND hDlg, const char* dlgTagName, char* titleOut, size_t titleOutMaxSize, const char* titleOutTag) const
 {
+#ifdef _WIN32
 	if (titleOut)
 		titleOut[0] = '\0';
 
@@ -1317,6 +1532,35 @@ bool NativeLangSpeaker::changeDlgLang(HWND hDlg, const char* dlgTagName, char* t
 		}
 	}
 	return true;
+#else
+	// Linux port: the Windows body also rewrites the dialog window title
+	// (SetWindowText) and the text of the dialog's child controls
+	// (GetDlgItem/SetWindowText) and combo boxes (SendMessage/CB_*). No
+	// dialog window exists on Linux yet, so those parts are skipped; the
+	// portable observable -- the char buffer filled from the same "title"
+	// attribute the Windows body also copies into titleOut -- is kept, with
+	// the same guards.
+	if (titleOut)
+		titleOut[0] = '\0';
+
+	if (!_nativeLang) return false;
+
+	NppXml::Element dlgNode = NppXml::firstChildElement(_nativeLang, "Dialog");
+	if (!dlgNode) return false;
+
+	dlgNode = searchDlgNode(dlgNode, dlgTagName);
+	if (!dlgNode) return false;
+
+	// Set Title
+	const char* titleToset = NppXml::attribute(dlgNode, titleOutTag && titleOutTag[0] ? titleOutTag : "title");
+	if ((titleToset && titleToset[0]) && hDlg)
+	{
+		if (titleOut && titleOutMaxSize)
+			strncpy(titleOut, titleToset, titleOutMaxSize - 1);
+	}
+
+	return true;
+#endif
 }
 
 bool NativeLangSpeaker::getMsgBoxLang(const char* msgBoxTagName, std::wstring& title, std::wstring& message) const
@@ -1332,15 +1576,24 @@ bool NativeLangSpeaker::getMsgBoxLang(const char* msgBoxTagName, std::wstring& t
 	msgBoxNode = searchDlgNode(msgBoxNode, msgBoxTagName);
 	if (!msgBoxNode) return false;
 
+#ifdef _WIN32
 	WcharMbcsConvertor& wmc = WcharMbcsConvertor::getInstance();
+#endif
 
 	// Set Title
 	const char* titre = NppXml::attribute(msgBoxNode, "title");
 	const char* msg = NppXml::attribute(msgBoxNode, "message");
 	if ((titre && titre[0]) && (msg && msg[0]))
 	{
+#ifdef _WIN32
 		title = wmc.char2wchar(titre, _nativeLangEncoding);
 		message = wmc.char2wchar(msg, _nativeLangEncoding);
+#else
+		// Linux port: string2wstring() (Common.cpp's portable branch) instead
+		// of the not-yet-portable WcharMbcsConvertor::char2wchar().
+		title = string2wstring(titre, _nativeLangEncoding);
+		message = string2wstring(msg, _nativeLangEncoding);
+#endif
 		return true;
 	}
 	return false;
@@ -1501,6 +1754,7 @@ std::wstring NativeLangSpeaker::getAttrNameByIdStr(const wchar_t* defaultStr, Np
 
 int NativeLangSpeaker::messageBox(const char* msgBoxTagName, HWND hWnd, const wchar_t* defaultMessage, const wchar_t* defaultTitle, int msgBoxType, int intInfo, const wchar_t* strInfo) const
 {
+#ifdef _WIN32
 	if (NppParameters::getInstance().isEndSessionCritical())
 		return IDCANCEL; // simulate Esc-key or Cancel-button as there should not be any big delay / code-flow block
 
@@ -1529,12 +1783,34 @@ int NativeLangSpeaker::messageBox(const char* msgBoxTagName, HWND hWnd, const wc
 	}
 
 	return NppDarkMode::darkMessageBoxW(hWnd, msg.c_str(), title.c_str(), msgBoxType);
+#else
+	// Linux port: there is no message box UI yet. The Windows body asks
+	// NppParameters whether the session is ending (its critical state forces
+	// IDCANCEL) and then shows the box through
+	// NppDarkMode::darkMessageBoxW(); neither NppParameters nor any UI exists
+	// under the seam. This branch therefore answers IDCANCEL -- the same
+	// value the Windows body returns in its own "do not block the session"
+	// case -- so callers treat it as "no answer / cancelled" and never as a
+	// fabricated confirmation. The $INT_REPLACE$/$STR_REPLACE$ substitution
+	// and the RTL flags become observable only once a UI exists; until then
+	// they are not executed, not faked.
+	(void)msgBoxTagName;
+	(void)hWnd;
+	(void)defaultMessage;
+	(void)defaultTitle;
+	(void)msgBoxType;
+	(void)intInfo;
+	(void)strInfo;
+
+	return IDCANCEL;
+#endif
 }
 
 // Default English localization during Notepad++ launch
 // is handled in NppDarkMode::subclassButtonControl.
 void NativeLangSpeaker::resizeCheckboxRadioBtn(HWND hWnd)
 {
+#ifdef _WIN32
 	static constexpr size_t classNameLen = 32;
 	wchar_t className[classNameLen]{};
 	::GetClassNameW(hWnd, className, classNameLen);
@@ -1559,4 +1835,8 @@ void NativeLangSpeaker::resizeCheckboxRadioBtn(HWND hWnd)
 				break;
 		}
 	}
+#else
+	// Linux port: the Windows body reads the control's class name and style (GetClassNameW/GetWindowLongPtrW) to size dark-mode buttons. No window or button exists on Linux yet, so there is nothing to do.
+	(void)hWnd;
+#endif
 }

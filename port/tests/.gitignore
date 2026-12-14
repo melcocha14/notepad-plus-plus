@@ -6,3 +6,5 @@
 /t_converters_asan
 /t_utf8_16
 /t_utf8_16_asan
+/t_localization
+/t_localization_asan
