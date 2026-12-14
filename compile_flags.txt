@@ -1,21 +1,63 @@
--std=c++20
 
 # Flags for clangd when it analyses this tree without a build system.
 #
 # Why this file exists: the vendored trees (scintilla/, lexilla/) and the Windows
 # sources have no CMake build on Linux, so clangd has no way to know their include
 # paths. Without this file it reports "file not found" for ILexer.h and then a
-# cascade of undeclared identifiers, which look like defects but are an LSP
-# configuration gap. The real build never uses this file: the engine builds with
-# its own makefiles and the port compiles with the seam include path.
-#
-# Paths are relative to this directory, which is how clangd resolves them.
-# Keep this list in sync with port/tests/compile_flags.txt and the include
-# directories in port/tools/win32-burndown.sh.
 
--Iscintilla/include
--Ilexilla/include
--Ilexilla/lexlib
--Ilexilla/lexers
+-std=c++20
+
 -IPowerEditor/src
+-IPowerEditor/src/MISC
+-IPowerEditor/src/MISC/Common
+-IPowerEditor/src/MISC/Exception
+-IPowerEditor/src/MISC/PluginsManager
+-IPowerEditor/src/MISC/Process
+-IPowerEditor/src/MISC/RegExt
+-IPowerEditor/src/MISC/hmac
+-IPowerEditor/src/MISC/md5
+-IPowerEditor/src/MISC/sha1
+-IPowerEditor/src/MISC/sha2
+-IPowerEditor/src/MISC/sha512
+-IPowerEditor/src/ScintillaComponent
+-IPowerEditor/src/WinControls
+-IPowerEditor/src/WinControls/AboutDlg
+-IPowerEditor/src/WinControls/AnsiCharPanel
+-IPowerEditor/src/WinControls/ClipboardHistory
+-IPowerEditor/src/WinControls/ColourPicker
+-IPowerEditor/src/WinControls/ContextMenu
+-IPowerEditor/src/WinControls/DockingWnd
+-IPowerEditor/src/WinControls/DocumentMap
+-IPowerEditor/src/WinControls/FileBrowser
+-IPowerEditor/src/WinControls/FindCharsInRange
+-IPowerEditor/src/WinControls/FunctionList
+-IPowerEditor/src/WinControls/Grid
+-IPowerEditor/src/WinControls/ImageListSet
+-IPowerEditor/src/WinControls/OpenSaveFileDialog
+-IPowerEditor/src/WinControls/PluginsAdmin
+-IPowerEditor/src/WinControls/Preference
+-IPowerEditor/src/WinControls/ProjectPanel
+-IPowerEditor/src/WinControls/ReadDirectoryChanges
+-IPowerEditor/src/WinControls/SplitterContainer
+-IPowerEditor/src/WinControls/StaticDialog
+-IPowerEditor/src/WinControls/StaticDialog/RunDlg
+-IPowerEditor/src/WinControls/StatusBar
+-IPowerEditor/src/WinControls/TabBar
+-IPowerEditor/src/WinControls/TaskList
+-IPowerEditor/src/WinControls/ToolBar
+-IPowerEditor/src/WinControls/ToolTip
+-IPowerEditor/src/WinControls/TrayIcon
+-IPowerEditor/src/WinControls/TreeView
+-IPowerEditor/src/WinControls/VerticalFileSwitcher
+-IPowerEditor/src/WinControls/WindowsDlg
+-IPowerEditor/src/WinControls/shortcut
+-IPowerEditor/src/json
 -IPowerEditor/src/platform
+-IPowerEditor/src/platform/compat
+-IPowerEditor/src/pugixml
+-IPowerEditor/src/uchardet
+-Ilexilla/include
+-Ilexilla/lexers
+-Ilexilla/lexlib
+-Iscintilla/include
+-std=c++20
