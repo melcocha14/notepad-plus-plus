@@ -19,6 +19,14 @@
 #include "EncodingMapper.h"
 #include "Scintilla.h"
 
+#ifndef _WIN32
+// Linux: _stricmp is an MSVC CRT function; the seam keeps it marked as
+// unreplaced (see npp_compat.h). strcasecmp from <strings.h> has the same
+// semantics for the encoding alias lists, which are pure ASCII, so the
+// case-insensitive lookup behaves identically.
+#include <strings.h>
+#endif
+
 // Don't change the order
 static EncodingUnit encodings[] = {
     {1250,  "windows-1250"},                                                                    //IDM_FORMAT_WIN_1250
@@ -89,7 +97,12 @@ bool isInListA(const char *token, const char *list)
 				word[j] = '\0';
 				j = 0;
 				
+#ifdef _WIN32
 				if (!_stricmp(token, word))
+#else
+				// Linux: same case-insensitive comparison via POSIX strcasecmp.
+				if (!strcasecmp(token, word))
+#endif
 					return true;
 			}
 		}

@@ -4,3 +4,5 @@
 /t_unicode_asan
 /t_converters
 /t_converters_asan
+/t_utf8_16
+/t_utf8_16_asan

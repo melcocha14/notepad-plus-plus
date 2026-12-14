@@ -55,3 +55,44 @@ sanitize: $(SOURCES) $(CONVERTERS_SOURCES) $(HEADERS)
 
 clean:
 	rm -f $(TARGET) $(TARGET)_asan $(CONVERTERS_TARGET) $(CONVERTERS_TARGET)_asan
+
+# ---------------------------------------------------------------------------
+# t_utf8_16 — standalone harness for the byte-level UTF-16 <-> UTF-8 file
+# converter (PowerEditor/src/Utf8_16.{h,cpp}). This one links the REAL module:
+# since the P1 seam adoption the translation unit compiles on Linux with no
+# Windows header at all. Appended below the original rules; the original
+# targets above are extended by extra prerequisites, not rewritten.
+# ---------------------------------------------------------------------------
+
+SRC_DIR := ../../PowerEditor/src
+UTF816_TARGET := t_utf8_16
+UTF816_SOURCES := t_utf8_16.cpp $(SRC_DIR)/Utf8_16.cpp
+UTF816_HEADERS := $(SRC_DIR)/Utf8_16.h
+
+CXXFLAGS += -I$(SRC_DIR)
+
+$(UTF816_TARGET): $(UTF816_SOURCES) $(UTF816_HEADERS)
+	$(CXX) $(CXXFLAGS) $(UTF816_SOURCES) -o $@
+
+.PHONY: t_utf8_16_run t_utf8_16_sanitize_run
+
+t_utf8_16_run: $(UTF816_TARGET)
+	./$(UTF816_TARGET)
+
+$(UTF816_TARGET)_asan: $(UTF816_SOURCES) $(UTF816_HEADERS)
+	$(CXX) $(CXXFLAGS) -g -fsanitize=address,undefined -fno-omit-frame-pointer $(UTF816_SOURCES) -o $@
+
+t_utf8_16_sanitize_run: $(UTF816_TARGET)_asan
+	./$(UTF816_TARGET)_asan
+
+# Extra prerequisites extend the original targets (GNU make merges the
+# prerequisite lists of repeated single-colon targets; the original recipes
+# are untouched and keep running in their original order).
+all: $(UTF816_TARGET)
+test: t_utf8_16_run
+sanitize: t_utf8_16_sanitize_run
+clean: t_utf8_16_clean
+
+.PHONY: t_utf8_16_clean
+t_utf8_16_clean:
+	rm -f $(UTF816_TARGET) $(UTF816_TARGET)_asan

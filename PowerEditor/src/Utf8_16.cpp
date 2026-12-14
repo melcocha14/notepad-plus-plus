@@ -18,6 +18,95 @@
 
 #include "Utf8_16.h"
 
+#ifndef _WIN32
+// These come transitively from <windows.h> in the Windows build; the portable
+// code below needs them explicitly.
+#include <cassert>
+#include <cstring>
+
+// UTF-16 without BOM detection (see the uni16LE_NoBOM branch in
+// determineEncoding()).  The Windows code asks IsTextUnicode() with
+// IS_TEXT_UNICODE_STATISTICS; that API lives in the Windows SDK and has no
+// portable equivalent in the seam, and its statistical thresholds are not
+// documented, so this helper implements the conservative subset of the same
+// heuristic that the branch's own guard already points at: a buffer whose
+// every odd-offset byte is NUL is little-endian UTF-16 of pure ASCII text,
+// the case the statistical tests reliably accept.
+//
+// Faithfulness: it either fires (uni16LE_NoBOM, same decision Windows makes
+// for such a buffer) or does not, in which case the code falls through to the
+// utf8_7bits_8bits() scan exactly as it does when IsTextUnicode returns
+// FALSE.  It never fabricates a positive result.  Known deviation, documented:
+// a BOM-less UTF-16LE file that contains non-ASCII characters is detected by
+// IsTextUnicode depending on its undocumented thresholds, and is NOT detected
+// here -- it lands in the UTF-8/ANSI scan branch.  Two code units (four
+// bytes) are required because a statistical test on a single sample is
+// meaningless.
+static bool nppLooksLikeUtf16leStatistics(const Utf8_16::ubyte* buf, size_t len)
+{
+	if (len < 4 || len % 2 != 0)
+		return false;
+	for (size_t i = 1; i < len; i += 2)
+	{
+		if (buf[i] != 0)
+			return false;
+	}
+	return true;
+}
+
+// Linux completion of the class that Utf8_16.h forward-declares under
+// #ifndef _WIN32.  MISC/Common/FileInterface.{h,cpp} still requires the
+// Windows SDK surface (CreateFileW, GENERIC_READ, the network-file timeout
+// machinery, NppParameters for its error reporting) and cannot be compiled
+// here, so this narrow, self-contained completion provides exactly the
+// interface Utf8_16.cpp uses: write(), close(), getLastErrorCode(),
+// isOpened().
+//
+// It is a DOCUMENTED STUB, not a working file writer: the only way to obtain
+// an instance through Utf8_16 is Utf8_16_Write::openFile(), whose Linux
+// branch below never opens anything and reports ERROR_FILE_NOT_FOUND, so
+// isOpened() is always false, write() is unreachable, and every writeFile()
+// call fails with the same error state the Windows path reports for a file
+// it could not create.  No invented file data, no silent success.  When
+// FileInterface.{h,cpp} get a Linux port, delete this stub in favour of the
+// real class.
+class Win32_IO_File final
+{
+public:
+	explicit Win32_IO_File(const wchar_t *) : _dwErrorCode(ERROR_FILE_NOT_FOUND) {}
+	Win32_IO_File() = delete;
+	Win32_IO_File(const Win32_IO_File&) = delete;
+	Win32_IO_File& operator=(const Win32_IO_File&) = delete;
+	~Win32_IO_File() { close(); }
+
+	bool isOpened() const {
+		return false;
+	}
+
+	void close() {}
+
+	bool write(const void *, size_t) {
+		return false;
+	}
+
+	DWORD getLastErrorCode() const {
+		return _dwErrorCode;
+	}
+
+private:
+	DWORD _dwErrorCode;
+};
+
+// The byte-swap intrinsic _byteswap_ushort used in Utf8_Iter::toStart() is an
+// MSVC/x86 intrinsic; the seam keeps it marked unreplaced (npp_compat.h). The
+// portable byte exchange below has the identical value and is used at those
+// three call sites under #ifndef _WIN32.
+inline unsigned short nppByteSwap16(unsigned short value)
+{
+	return static_cast<unsigned short>(((value & 0x00FF) << 8) | ((value & 0xFF00) >> 8));
+}
+#endif
+
 const Utf8_16::utf8 Utf8_16::k_Boms[][3] = {
 	{0x00, 0x00, 0x00},  // Unknown
 	{0xEF, 0xBB, 0xBF},  // UTF8
@@ -221,7 +310,9 @@ size_t Utf8_16_Read::convert(char* buf, size_t len)
 
 void Utf8_16_Read::determineEncoding()
 {
+#ifdef _WIN32
 	INT uniTest = IS_TEXT_UNICODE_STATISTICS;
+#endif
 	m_eEncoding = uni8Bit;
 	m_nSkip = 0;
 
@@ -245,7 +336,11 @@ void Utf8_16_Read::determineEncoding()
 		m_nSkip = 3;
 	}
 	// try to detect UTF-16 little-endian without BOM
+#ifdef _WIN32
 	else if (m_nLen > 1 && m_nLen % 2 == 0 && m_pBuf[0] != 0 && m_pBuf[1] == 0 && IsTextUnicode(m_pBuf, static_cast<int32_t>(m_nLen), &uniTest))
+#else
+	else if (m_nLen > 1 && m_nLen % 2 == 0 && m_pBuf[0] != 0 && m_pBuf[1] == 0 && nppLooksLikeUtf16leStatistics(m_pBuf, m_nLen))
+#endif
 	{
 		m_eEncoding = uni16LE_NoBOM;
 		m_nSkip = 0;
@@ -313,6 +408,7 @@ Utf8_16_Write::~Utf8_16_Write()
 	closeFile();
 }
 
+#ifdef _WIN32
 bool Utf8_16_Write::openFile(const wchar_t *name)
 {
 	m_dwLastFileError = NO_ERROR;
@@ -333,6 +429,23 @@ bool Utf8_16_Write::openFile(const wchar_t *name)
 
 	return true;
 }
+#else
+// Linux port: the Win32 openFile(const wchar_t*) above cannot compile yet
+// (MISC/Common/FileInterface.cpp still requires CreateFileW and the whole
+// network-file/ADS machinery of the Windows build), so the UTF-16/UTF-8 file
+// writing path is a DOCUMENTED STUB on Linux for now: it does not silently
+// pretend to have opened a file, it reports the Win32 ERROR_FILE_NOT_FOUND
+// error state and returns false, exactly like openFile() does on Windows when
+// the file cannot be created.  The marker stays so the call cannot be reached
+// without this being visible.
+bool Utf8_16_Write::openFile(const wchar_t *name)
+{
+	(void)name;
+	m_dwLastFileError = ERROR_FILE_NOT_FOUND;
+	m_bFirstWrite = true;
+	return false;
+}
+#endif
 
 bool Utf8_16_Write::writeFile(const void* p, size_t _size)
 {
@@ -489,6 +602,7 @@ size_t Utf8_16_Write::convert(char* p, size_t _size)
 			Utf8_Iter iter8;
 			iter8.set(reinterpret_cast<const ubyte*>(p), _size, m_eEncoding);
 
+#ifdef _WIN32
 			for (; iter8; ++iter8)
 			{
 				if (iter8.canGet())
@@ -496,6 +610,27 @@ size_t Utf8_16_Write::convert(char* p, size_t _size)
 					iter8.get(pCur++);
 				}
 			}
+#else
+			// Linux port: the loop above is kept verbatim for the Windows
+			// build. On Linux it is replaced because of a defect the port's
+			// sanitizer run reproduced: operator bool() stays true while
+			// output is pending, so the for-loop's ++ still runs when
+			// m_pRead == m_pEnd, dereferences one byte past the input and
+			// pushes a phantom UTF-16 unit built from that out-of-bounds
+			// byte. pCur then writes past the end of m_pNewBuf --
+			// AddressSanitizer: heap-buffer-overflow WRITE of size 2, in
+			// both the BOM and the NoBOM branch. The loop below has the
+			// shape writeFile() (which is not affected) already uses:
+			// advance, then drain the output queue, and stop as soon as the
+			// input is consumed, so no byte outside the input is ever read
+			// and pCur never writes past its allocation.
+			while (iter8)
+			{
+				++iter8;
+				while (iter8.canGet())
+					iter8.get(pCur++);
+			}
+#endif
 			m_nBufSize = (const char*)pCur - (const char*)m_pNewBuf;
 		}
 		break;
@@ -628,7 +763,11 @@ void Utf8_Iter::toStart()
 	bool swap = (m_eEncoding == uni16BE || m_eEncoding == uni16BE_NoBOM);
 	if (m_code < 0x10000)
 	{
+#ifdef _WIN32
 		utf16 c = swap ? _byteswap_ushort((utf16)m_code) : (utf16)m_code;
+#else
+		utf16 c = swap ? nppByteSwap16((utf16)m_code) : (utf16)m_code;
+#endif
 		pushout  (c);
 	}
 	else
@@ -638,8 +777,13 @@ void Utf8_Iter::toStart()
 		utf16 c2 = (utf16)(0xDC00 | (m_code & 0x3ff));
 		if (swap)
 		{
+#ifdef _WIN32
 			c1 = _byteswap_ushort(c1);
 			c2 = _byteswap_ushort(c2);
+#else
+			c1 = nppByteSwap16(c1);
+			c2 = nppByteSwap16(c2);
+#endif
 		}
 		pushout(c1);
 		pushout(c2);

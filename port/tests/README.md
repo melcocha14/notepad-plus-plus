@@ -130,3 +130,40 @@ the source**, never characters:
 * embedded NUL bytes and NUL code units are ordinary data and are preserved;
 * nothing is NUL-terminated by contract — the `…CString` overloads are the ones
   that stop at the first NUL.
+
+## The byte-level file converter — `t_utf8_16.cpp`
+
+Appended for the P1 adoption of `PowerEditor/src/Utf8_16.{h,cpp}` (build rules at
+the end of the `Makefile`; the original targets above are extended by extra
+prerequisites, not rewritten).
+
+```sh
+cd port/tests
+make t_utf8_16_run          # build and run the 22 cases
+make sanitize               # also runs it under ASan + UBSan
+```
+
+This harness links the **real** `PowerEditor/src/Utf8_16.cpp`: since the P1 seam
+adoption that translation unit compiles on Linux with no Windows header at all
+(no `Parameters.h`, no `FileInterface.h`), so every case exercises the production
+code, including the portable branches added for the port.
+
+| Case | What it proves |
+| --- | --- |
+| `bom_table` | `k_Boms` rows match the upstream constants byte-exactly |
+| `detect_boms` | `determineEncodingFromBOM()` detects LE/BE/UTF-8 BOMs and rejects truncated ones |
+| `utf8_bom_read` / `utf8_nobom_passthrough` / `ascii7_read` | the read-side pass-through encodings keep their upstream meaning |
+| `utf16le_exact_bytes` / `utf16be_exact_bytes` / `utf8_write_bom` | the writer produces byte-exact UTF-16 code units and the UTF-8 BOM |
+| `utf16le_bom_round_trip` / `utf16be_bom_round_trip` | UTF-8 → UTF-16 (LE and BE, with BOM) → UTF-8 is byte-identical for mixed BMP + astral text; the BE path exercises the portable replacement of `_byteswap_ushort` |
+| `utf16le_nobom_ascii_detected` / `utf16le_nobom_latin1_detected` | the Linux replacement of `IsTextUnicode(IS_TEXT_UNICODE_STATISTICS)` detects BOM-less UTF-16LE whose code units all have a NUL high byte |
+| `utf16le_nobom_nonlatin1_not_detected` | the documented deviation: code units with a non-NUL high byte (≥ U+0100, e.g. `€`) are **not** claimed; the buffer falls to the same UTF-8/ANSI scan Windows falls back to when `IsTextUnicode` returns FALSE |
+| `surrogate_write_le` / `surrogate_write_be` / `surrogate_read_le` / `surrogate_read_be` | U+1F600 round-trips through the surrogate pair `D83D DE00`, byte-exactly, both endians, both directions |
+| `truncated_utf8_write` / `truncated_utf16_read` / `truncated_surrogate_read` | truncated input is deterministic and touches no memory outside the buffers (the sanitizer build proves the "no outside memory" part) |
+| `openfile_stub_reports_error` | `Utf8_16_Write::openFile()` on Linux is the documented stub: it reports `ERROR_FILE_NOT_FOUND` and never pretends to have opened a file |
+| `two_readers_sequential` | two `Utf8_16_Read` instances in one process stay correct despite the shared static first-chunk `nSkip` in `convert()` |
+
+The `utf16be`/surrogate cases pin the Linux replacement of `_byteswap_ushort` (a
+plain 16-bit byte exchange with the identical value), and
+`utf16le_nobom_nonlatin1_not_detected` pins the one deliberate behavioural
+divergence of the port (see the comment on `nppLooksLikeUtf16leStatistics()` in
+`Utf8_16.cpp`).
