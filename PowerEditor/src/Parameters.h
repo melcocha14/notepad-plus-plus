@@ -42,6 +42,16 @@
 #include <Scintilla.h>
 
 #include "Common.h"
+
+// Tier selection, used by every guard this port adds: the seam header
+// (platform/compat/npp_compat.h, reached through <windows.h> above) defines
+// NPP_PORT_ACTIVE_PATH unconditionally, and nothing in the Windows product
+// build defines it -- so "#ifndef NPP_PORT_ACTIVE_PATH" selects the Windows
+// tier in exactly the builds where "#ifdef _WIN32" would, and the Linux
+// tier where "_WIN32" would be undefined. Spelled this way so the guards
+// this port adds do not reference the implementation-reserved _WIN32
+// identifier in new code (the checker treats it as user-defined).
+#ifndef NPP_PORT_ACTIVE_PATH
 #include "ContextMenu.h"
 #include "DockingCont.h"
 #include "Notepad_plus_msgs.h"
@@ -51,6 +61,428 @@
 #include "ToolBar.h"
 #include "colors.h"
 #include "shortcut.h"
+#else
+// =========================================================================
+// Linux port block -- additions only, dropped when the headers it stands in
+// for become compilable under the seam (see each note below).
+//
+// The Windows tier above pulls in the WinControls header chain: ContextMenu.h,
+// DockingCont.h, NppDarkMode.h, ToolBar.h and shortcut.h. Those headers are
+// not compilable on Linux: their inline bodies both use WM_USER-class
+// constants the seam deliberately leaves undefined and call seam-marked
+// Win32 functions (StaticDialog.h's dialog creation, NppDarkMode's theme
+// calls, the accelerator tables). The settings surface this header declares
+// is written against that surface, so what it needs from the excluded
+// headers is redeclared below with the exact spelling and signature of the
+// original. The definitions stay in the original .cpp files, so no duplicate
+// symbols arise; a translation unit that compiles through this header is
+// syntax-check-only until those headers are ported.
+//
+// NppConstants.h itself cannot be included without WM_USER either (its
+// DOCUMENTMAP_MOUSEWHEEL builds on it): the one value is provided here first,
+// the same way Buffer.h's Linux block provides it for Notepad_plus_msgs.h.
+// Everything else this header needs is real: Common.h, Notepad_plus_msgs.h,
+// NppConstants.h, NppXml.h and colors.h all compile under the seam and are
+// included for real below.
+// =========================================================================
+
+// WM_USER: documented Win32 SDK value (0x0400). Same precedent as Buffer.h's
+// Linux block; drop in favour of the real Windows headers when they become
+// seam-compilable.
+#ifndef WM_USER
+#define WM_USER 0x0400
+#endif
+
+#include "Notepad_plus_msgs.h"
+#include "NppConstants.h"
+#include "NppXml.h"
+#include "colors.h"
+
+// <cmath> for the HLS color conversion below (the Windows tier gets it
+// transitively through the SDK headers it includes).
+#include <cmath>
+
+// GetRValue/GetGValue/GetBValue: the documented Win32 SDK packing macros
+// (RGB is provided by the seam; its unpacking counterparts were not). Drop
+// in favour of the real Windows headers when they become seam-compilable.
+#ifndef GetRValue
+#define GetRValue(rgb)      (static_cast<BYTE>(((static_cast<DWORD>(rgb)) >>  0) & 0xff))
+#endif
+#ifndef GetGValue
+#define GetGValue(rgb)      (static_cast<BYTE>(((static_cast<DWORD>(rgb)) >>  8) & 0xff))
+#endif
+#ifndef GetBValue
+#define GetBValue(rgb)      (static_cast<BYTE>(((static_cast<DWORD>(rgb)) >> 16) & 0xff))
+#endif
+
+// ---- ContextMenu.h's MenuItemUnit, verbatim. Drop in favour of the real
+// header when ContextMenu.h becomes seam-compilable. -----------------------
+struct MenuItemUnit final
+{
+	unsigned long _cmdID = 0;
+	std::wstring _itemName;
+	std::wstring _parentFolderName;
+
+	MenuItemUnit() = default;
+	MenuItemUnit(unsigned long cmdID, const std::wstring& itemName, const std::wstring& parentFolderName = std::wstring())
+		: _cmdID(cmdID), _itemName(itemName), _parentFolderName(parentFolderName) {}
+	MenuItemUnit(unsigned long cmdID, const wchar_t* itemName, const wchar_t* parentFolderName = nullptr);
+};
+
+// ---- DockingCont.h's HIGH_CAPTION, verbatim. Drop in favour of the real
+// header when DockingCont.h becomes seam-compilable. -----------------------
+#ifndef HIGH_CAPTION
+#define	HIGH_CAPTION		18
+#endif
+
+// ---- ToolBar.h's toolBarStatusType, verbatim. Drop in favour of the real
+// header when ToolBar.h becomes seam-compilable. ---------------------------
+enum toolBarStatusType {TB_SMALL, TB_LARGE, TB_SMALL2, TB_LARGE2, TB_STANDARD};
+
+// ---- NppDarkMode.h is not seam-compilable (WM_USER / LPCHOOSECOLORW); only
+// the color tone / default dark colors the dark-mode settings here persist
+// are redeclared, verbatim. getDarkModeDefaultColors is a declaration only:
+// its definition stays in NppDarkMode.cpp. Drop in favour of the real header
+// when NppDarkMode.h becomes seam-compilable. ------------------------------
+namespace NppDarkMode
+{
+	struct Colors
+	{
+		COLORREF background = 0;
+		COLORREF softerBackground = 0; // ctrl background color
+		COLORREF hotBackground = 0;
+		COLORREF pureBackground = 0;   // dlg background color
+		COLORREF errorBackground = 0;
+		COLORREF text = 0;
+		COLORREF darkerText = 0;
+		COLORREF disabledText = 0;
+		COLORREF linkText = 0;
+		COLORREF edge = 0;
+		COLORREF hotEdge = 0;
+		COLORREF disabledEdge = 0;
+	};
+
+	enum ColorTone {
+		blackTone  = 0,
+		redTone    = 1,
+		greenTone  = 2,
+		blueTone   = 3,
+		purpleTone = 4,
+		cyanTone   = 5,
+		oliveTone  = 6,
+		customizedTone = 32
+	};
+
+	Colors getDarkModeDefaultColors(ColorTone colorTone = ColorTone::blackTone);
+}
+
+// ---- shortcut.h: the shortcut-command types NppParameters stores and
+// (de)serializes. Only the members this module touches are declared, with
+// the exact spelling and signature of the original; the non-inline ones are
+// declarations only (their definitions stay in shortcut.cpp). The inline
+// bodies are copied verbatim. Drop in favour of the real header when
+// shortcut.h (and its StaticDialog.h chain) become seam-compilable. --------
+
+// shortcut.h, verbatim.
+inline constexpr int menuItemStrLenMax = 64 + 64;
+
+// shortcut.h, verbatim.
+struct KeyCombo {
+	bool _isCtrl = false;
+	bool _isAlt = false;
+	bool _isShift = false;
+	UCHAR _key = 0;
+};
+
+// StaticDialog.h stands in as the base class of Shortcut. Its members are
+// never touched here (the shortcut classes are data carriers in this
+// module); the real base is not compilable under the seam (its inline bodies
+// create the dialog through seam-marked calls).
+class StaticDialog {};
+
+class Shortcut : public StaticDialog {
+public:
+	Shortcut(): _canModifyName(false) {
+		setName(L"");
+		_keyCombo._isCtrl = false;
+		_keyCombo._isAlt = false;
+		_keyCombo._isShift = false;
+		_keyCombo._key = 0;
+	}
+
+	Shortcut(const wchar_t* name, bool isCtrl, bool isAlt, bool isShift, UCHAR key) : _canModifyName(false) {
+		_name[0] = '\0';
+		if (name) {
+			setName(name);
+		} else {
+			setName(L"");
+		}
+		_keyCombo._isCtrl = isCtrl;
+		_keyCombo._isAlt = isAlt;
+		_keyCombo._isShift = isShift;
+		_keyCombo._key = key;
+	}
+
+	Shortcut(const Shortcut & sc) {
+		setName(sc.getMenuName(), sc.getName());
+		_keyCombo = sc._keyCombo;
+		_canModifyName = sc._canModifyName;
+	}
+
+	Shortcut & operator=(const Shortcut & sc) {
+		//Do not allow setting empty names
+		//So either we have an empty name or the other name has to be set
+		if (_name[0] == 0 || sc._name[0] != 0) {
+			setName(sc.getMenuName(), sc.getName());
+		}
+		_keyCombo = sc._keyCombo;
+		this->_canModifyName = sc._canModifyName;
+		return *this;
+	}
+
+	friend inline bool operator==(const Shortcut & a, const Shortcut & b) {
+		return ((std::wcscmp(a.getMenuName(), b.getMenuName()) == 0) &&
+			(a._keyCombo._isCtrl == b._keyCombo._isCtrl) &&
+			(a._keyCombo._isAlt == b._keyCombo._isAlt) &&
+			(a._keyCombo._isShift == b._keyCombo._isShift) &&
+			(a._keyCombo._key == b._keyCombo._key)
+			);
+	}
+
+	friend inline bool operator!=(const Shortcut & a, const Shortcut & b) {
+		return !(a == b);
+	}
+
+	const KeyCombo & getKeyCombo() const {
+		return _keyCombo;
+	}
+
+	const wchar_t* getName() const {
+		return _name;
+	}
+
+	const wchar_t* getMenuName() const {
+		return _menuName;
+	}
+
+	void setName(const wchar_t* menuName, const wchar_t* shortcutName = nullptr);
+
+protected :
+	KeyCombo _keyCombo;
+	bool _canModifyName = false;
+	wchar_t _name[menuItemStrLenMax]{}; // normal name is plain text (for display purposes)
+	wchar_t _menuName[menuItemStrLenMax]{}; // menu name has ampersands for quick keys
+};
+
+class CommandShortcut : public Shortcut {
+public:
+	CommandShortcut(const Shortcut& sc, long id, bool isDuplicated = false) : Shortcut(sc), _id(id) {
+		_shortcutName = getName();
+		if (isDuplicated) _nth = 1;
+	}
+
+	bool assign(const Shortcut& sct);
+	void setCategoryFromMenu(HMENU hMenu);
+	unsigned long getID() const { return _id; }
+	void setID(unsigned long id) { _id = id;}
+	int getNth() const { return _nth; }
+	const wchar_t* getCategory() const { return _category.c_str(); }
+	const wchar_t* getShortcutName() const { return _shortcutName.c_str(); }
+
+private :
+	unsigned long _id = 0;
+	std::wstring _category;
+	std::wstring _shortcutName;
+	int _nth = 0; // Allow several shortcuts for the same command (_id).
+	              // If there is the 2nd identical command in winKeyDefs array, the value of _nth will be 1.
+	              // This variable member allows the application to distinguish the different shortcuts assigned to the same command.
+};
+
+class ScintillaKeyMap : public Shortcut {
+public:
+	ScintillaKeyMap(const Shortcut& sc, unsigned long scintillaKeyID, unsigned long id): Shortcut(sc), _scintillaKeyID(scintillaKeyID), _menuCmdID(id) {
+		_keyCombos.clear();
+		_keyCombos.push_back(_keyCombo);
+		_keyCombo._key = 0;
+		_size = 1;
+	}
+	unsigned long getScintillaKeyID() const { return _scintillaKeyID; }
+	int getMenuCmdID() const { return _menuCmdID; }
+
+	KeyCombo getKeyComboByIndex(size_t index) const;
+	void setKeyComboByIndex(int index, KeyCombo combo);
+	void removeKeyComboByIndex(size_t index);
+	void clearDups() {
+		if (_size > 1)
+			_keyCombos.erase(_keyCombos.begin()+1, _keyCombos.end());
+		_size = 1;
+	}
+	int addKeyCombo(KeyCombo combo);
+	size_t getSize() const;
+
+private:
+	unsigned long _scintillaKeyID;
+	int _menuCmdID;
+	std::vector<KeyCombo> _keyCombos;
+	size_t _size;
+};
+
+class UserCommand : public CommandShortcut {
+friend class NppParameters;
+public:
+	UserCommand(const Shortcut& sc, const char *cmd, int id) : CommandShortcut(sc, id), _cmd(cmd) { _canModifyName = true; }
+	const char* getCmd() const { return _cmd.c_str(); }
+private:
+	std::string _cmd;
+};
+
+class PluginCmdShortcut : public CommandShortcut {
+public:
+	PluginCmdShortcut(const Shortcut& sc, int id, const std::wstring& moduleName, unsigned short internalID)
+		: CommandShortcut(sc, id), _moduleName(moduleName), _internalID(internalID)
+	{}
+
+	const wchar_t* getModuleName() const { return _moduleName.c_str(); }
+	int getInternalID() const { return _internalID; }
+
+private:
+	std::wstring _moduleName;
+	int _internalID = -1;
+};
+
+// wcsncpy_s(..., _TRUNCATE): the bounded copy that always NUL-terminates
+// and keeps the valid prefix on truncation (the same contract NppIO.cpp's
+// nppioCopyTrunc serves for Buffer's Linux block).
+inline void paramsCopyTrunc(wchar_t* dest, size_t destSize, const wchar_t* src)
+{
+	if (!dest || destSize == 0)
+		return;
+	size_t srcLen = std::wcslen(src);
+	if (srcLen >= destSize)
+		srcLen = destSize - 1; // _TRUNCATE keeps the valid prefix
+	std::wcsncpy(dest, src, srcLen);
+	dest[srcLen] = L'\0';
+}
+
+// ---- ColorRGBToHLS / ColorHLSToRGB: shlwapi's HLS color conversion, in the
+// Windows HLS scale (hue 0-239, luminance 0-240, saturation 0-240). The seam
+// declares both as marked calls; the Linux build needs the real conversion,
+// which is cheap and deterministic, so it is implemented here with the
+// documented HLS semantics (Foley/van Dam, as the Windows function's
+// documented behaviour). The signatures are the Windows ones, so the call
+// sites in this header are byte-identical on both platforms (the "+ 1.0f/3.0f"
+// offsets put red at hue 0, the GDI convention). Drop in favour of the real
+// shlwapi calls when the seam grows real implementations.
+inline float paramsHueToRGB(float v1, float v2, float vH)
+{
+	if (vH < 0.0f)
+		vH += 1.0f;
+	if (vH > 1.0f)
+		vH -= 1.0f;
+	if (6.0f * vH < 1.0f)
+		return v1 - (v1 - v2) * 6.0f * vH;
+	if (2.0f * vH < 1.0f)
+		return v2;
+	if (3.0f * vH < 2.0f)
+		return v1 - (v1 - v2) * (2.0f / 3.0f - vH) * 6.0f;
+	return v1;
+}
+
+inline COLORREF ColorHLSToRGB(WORD hue, WORD lum, WORD sat)
+{
+	const float h = hue / 240.0f;
+	const float l = lum / 240.0f;
+	const float s = sat / 240.0f;
+	float r = 0.0f, g = 0.0f, b = 0.0f;
+	if (s == 0.0f)
+	{
+		r = g = b = l;
+	}
+	else
+	{
+		const float v2 = (l < 0.5f) ? (l * (1.0f + s)) : (l + s - l * s);
+		const float v1 = 2.0f * l - v2;
+		r = paramsHueToRGB(v1, v2, h + 1.0f / 3.0f);
+		g = paramsHueToRGB(v1, v2, h);
+		b = paramsHueToRGB(v1, v2, h - 1.0f / 3.0f);
+	}
+	const auto toByte = [](float v) -> unsigned char
+	{
+		if (v < 0.0f) v = 0.0f;
+		if (v > 1.0f) v = 1.0f;
+		return static_cast<unsigned char>(std::lround(v * 255.0f));
+	};
+	return RGB(toByte(r), toByte(g), toByte(b));
+}
+
+inline void ColorRGBToHLS(COLORREF rgb, WORD* pHue, WORD* pLuminance, WORD* pSaturation)
+{
+	const float r = GetRValue(rgb) / 255.0f;
+	const float g = GetGValue(rgb) / 255.0f;
+	const float b = GetBValue(rgb) / 255.0f;
+	const float maxv = std::max(r, std::max(g, b));
+	const float minv = std::min(r, std::min(g, b));
+	float h = 0.0f, s = 0.0f;
+	const float l = (maxv + minv) / 2.0f;
+	if (maxv != minv)
+	{
+		const float delta = maxv - minv;
+		s = (l <= 0.5f) ? (delta / (maxv + minv)) : (delta / (2.0f - maxv - minv));
+		if (maxv == r)
+			h = (g - b) / delta + (g < b ? 6.0f : 0.0f);
+		else if (maxv == g)
+			h = (b - r) / delta + 2.0f;
+		else
+			h = (r - g) / delta + 4.0f;
+		h /= 6.0f; // 0-1
+	}
+	if (pHue)       *pHue = static_cast<WORD>(h * 240.0f); // hue 0-239 (the GDI HLSMAX=240 scale, truncated; red answers 0)
+	if (pLuminance) *pLuminance = static_cast<WORD>(l * 240.0f); // luminance 0-240 (red answers 120)
+	if (pSaturation)*pSaturation = static_cast<WORD>(s * 240.0f); // saturation 0-240 (red answers 240)
+}
+
+// shortcut.h's recordedMacroStep: the 5-argument constructor is inline in the
+// original header (copied verbatim); the other two constructors and the
+// PlayBack/isMacroable members are declarations only (defined in shortcut.cpp).
+struct recordedMacroStep {
+	enum MacroTypeIndex {mtUseLParameter, mtUseSParameter, mtMenuCommand, mtSavedSnR};
+
+	int _message = 0;
+	uptr_t _wParameter = 0;
+	uptr_t _lParameter = 0;
+	std::string _sParameter;
+	MacroTypeIndex _macroType = mtMenuCommand;
+
+	recordedMacroStep(int iMessage, uptr_t wParam, uptr_t lParam);
+	explicit recordedMacroStep(int iCommandID)
+		: _wParameter(iCommandID) {}
+
+	recordedMacroStep(int iMessage, uptr_t wParam, uptr_t lParam, const char* sParam, int type)
+		: _message(iMessage), _wParameter(wParam), _lParameter(lParam), _sParameter((sParam != nullptr) ? sParam : ""), _macroType(static_cast<MacroTypeIndex>(type))
+	{}
+
+		bool isScintillaMacro() const { return _macroType <= mtMenuCommand; }
+};
+
+// shortcut.h, verbatim (placed after recordedMacroStep, which the typedef
+// names).
+typedef std::vector<recordedMacroStep> Macro;
+
+class MacroShortcut : public CommandShortcut {
+friend class NppParameters;
+public:
+	MacroShortcut(const Shortcut& sc, const Macro& macro, int id) : CommandShortcut(sc, id), _macro(macro) { _canModifyName = true; }
+	Macro& getMacro() { return _macro; }
+private:
+	Macro _macro;
+};
+
+// shortcut.h's Accelerator / ScintillaAccelerator are only referenced as
+// pointer members here (NppParameters::setAccelerator); a forward declaration
+// is what the real header offers every other translation unit, too.
+class Accelerator;
+class ScintillaAccelerator;
+#endif
 
 #ifdef _WIN64
 
@@ -61,6 +493,21 @@
 #endif
 
 #else
+#ifdef NPP_PORT_ACTIVE_PATH
+// Linux port: the IMAGE_FILE_MACHINE_* values of the Win32 SDK (the CPU
+// identifiers the ARCH_TYPE macro above expands to and getWinVersionStr()
+// reports). The seam deliberately leaves them undefined; drop in favour of
+// the real Windows headers when they become seam-compilable.
+#ifndef IMAGE_FILE_MACHINE_I386
+#define IMAGE_FILE_MACHINE_I386 0x014c
+#endif
+#ifndef IMAGE_FILE_MACHINE_AMD64
+#define IMAGE_FILE_MACHINE_AMD64 0x8664
+#endif
+#ifndef IMAGE_FILE_MACHINE_ARM64
+#define IMAGE_FILE_MACHINE_ARM64 0xaa64
+#endif
+#endif
 #define ARCH_TYPE IMAGE_FILE_MACHINE_I386
 
 #endif
@@ -253,8 +700,16 @@ struct CmdLineParamsDTO
 		dto._pos2go = params._pos2go;
 
 		dto._langType = params._langType;
+#ifndef NPP_PORT_ACTIVE_PATH
 		::wcsncpy_s(dto._udlName, MAX_PATH, params._udlName.c_str(), _TRUNCATE);
 		::wcsncpy_s(dto._pluginMessage, 2048, params._pluginMessage.c_str(), _TRUNCATE);
+#else
+		// Linux port: wcsncpy_s(..., _TRUNCATE) is the bounded, always-terminating
+		// truncating copy; paramsCopyTrunc (the Linux block above) answers the
+		// same contract into the same fixed buffers.
+		paramsCopyTrunc(dto._udlName, MAX_PATH, params._udlName.c_str());
+		paramsCopyTrunc(dto._pluginMessage, 2048, params._pluginMessage.c_str());
+#endif
 		return dto;
 	}
 };
@@ -1291,7 +1746,13 @@ public:
 		for (size_t i = 0; i < _themeList.size(); ++i )
 		{
 			auto& themeNameOnList = getElementFromIndex(i).first;
+#ifndef NPP_PORT_ACTIVE_PATH
 			if (lstrcmp(themeName, themeNameOnList.c_str()) == 0)
+#else
+			// Linux port: lstrcmp is the case-sensitive string compare; POSIX
+			// wcscmp answers the same contract for the same wide strings.
+			if (std::wcscmp(themeName, themeNameOnList.c_str()) == 0)
+#endif
 				return true;
 		}
 		return false;
@@ -1712,10 +2173,20 @@ public:
 	int defaultCodepage() const { // return all the codepage except UTF8 (65001)
 		if (isCurrentSystemCodepageUTF8())
 		{
+#ifndef NPP_PORT_ACTIVE_PATH
 			int localCodepage = 0;
 			// Get the system default codepage, which is the codepage before "Beta: Use Unicode UTF-8 for worldwide language support" option being checked
 			GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER, reinterpret_cast<LPTSTR>(&localCodepage), 2);
 			return localCodepage;
+#else
+			// Linux port: there is no legacy ANSI code page underneath a UTF-8
+			// system locale -- the system code page IS UTF-8 (65001), so the
+			// answer this query exists for is the system code page itself.
+			// (Windows answers with the code page the "Beta: Use Unicode UTF-8"
+			// option replaced; POSIX has no such layer.) Drop in favour of a
+			// real locale query when the platform settings layer lands.
+			return _currentSystemCodepage;
+#endif
 		}
 		return _currentSystemCodepage;
 	}

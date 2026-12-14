@@ -19,9 +19,11 @@
 
 #include <windows.h>
 
+#ifdef _WIN32
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <strsafe.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -47,30 +49,1505 @@
 #include <SciLexer.h>
 #include <Scintilla.h>
 
+#ifdef _WIN32
 #include "AboutDlg.h"
-#include "Common.h"
 #include "ContextMenu.h"
 #include "Notepad_plus.h"
 #include "Notepad_plus_Window.h"
-#include "Notepad_plus_msgs.h"
-#include "NppConstants.h"
 #include "NppDarkMode.h"
-#include "NppXml.h"
 #include "ScintillaEditView.h"
 #include "ToolBar.h"
 #include "UserDefineDialog.h"
 #include "hmac.h"
-#include "keys.h"
 #include "localization.h"
+#include "shortcut.h"
+#endif
+#include "Common.h"
+#include "Notepad_plus_msgs.h"
+#include "NppConstants.h"
+#include "NppXml.h"
+#include "keys.h"
 #include "localizationString.h"
 #include "menuCmdID.h"
 #include "resource.h"
-#include "shortcut.h"
 #include "verifySignedfile.h"
 
 #ifdef _MSC_VER
 #pragma warning(disable : 4996) // for GetVersionEx()
 #endif
+
+#ifndef _WIN32
+// =========================================================================
+// Linux port block -- additions only; dropped once the headers it stands in
+// for become compilable under the seam (see each note).
+//
+// The Windows block above pulls in the GUI-header chain (AboutDlg.h ->
+// StaticDialog, ContextMenu.h, Notepad_plus.h -> every dialog header,
+// Notepad_plus_Window.h, NppDarkMode.h, ScintillaEditView.h -> its 7000-line
+// header, ToolBar.h, UserDefineDialog.h, localization.h, shortcut.h ->
+// StaticDialog.h). Those headers are not compilable on Linux: their inline
+// bodies both use WM_USER-class constants the seam deliberately leaves
+// undefined and call seam-marked Win32 functions. The logic of this
+// translation unit (the whole settings surface of Notepad++: config.xml,
+// langs.xml, stylers.xml, sessions, shortcuts, UDLs) is written against that
+// surface, so what it needs from the excluded headers is redeclared below
+// with the exact spelling and signature of the original. The definitions
+// stay in the original .cpp files, so no duplicate symbols arise; this
+// translation unit is syntax-check-only until then (a link needs the real
+// definitions, or the link doubles of port/tests/t_parameters.cpp).
+//
+// hmac.h is Windows-only as written (BCrypt + the registry MachineGuid);
+// its two static functions are re-implemented below for real: the machine
+// identifier comes from /etc/machine-id (the same "stable per-machine id"
+// contract, answering the empty string on failure like the original), and
+// the HMAC is HMAC-SHA-256 (RFC 2104) over the vendored portable sha-256
+// implementation that Common.cpp already uses.
+// =========================================================================
+
+// ---- Notepad_plus_Window.h: only the window class name this module passes
+// to its window lookups. Declaration only; the definition stays in
+// Notepad_plus_Window.cpp. Drop in favour of the real header when
+// Notepad_plus_Window.h becomes seam-compilable. -------------------------
+class Notepad_plus_Window
+{
+public:
+	static const wchar_t* getClassName();
+};
+
+// ---- NppDarkMode.h is not seam-compilable (WM_USER / LPCHOOSECOLORW); only
+// the dark message box is used here. Declaration only; the definition stays
+// in NppDarkMode.cpp. Drop in favour of the real header when NppDarkMode.h
+// becomes seam-compilable. ------------------------------------------------
+namespace NppDarkMode
+{
+	int darkMessageBoxW(HWND hWnd, LPCWSTR lpText, LPCWSTR lpCaption, UINT uType);
+	bool isEnabled();
+	void setAdvancedOptions();
+}
+
+// ---- AboutDlg.h's NetworkPathWarningBox (it lives there, not in
+// lesDlgs.h): only the members this module calls. The base class is the
+// Parameters.h Linux block's StaticDialog stand-in. The non-inline members
+// are declarations only (defined in AboutDlg.cpp). Drop in favour of the
+// real header when AboutDlg.h becomes seam-compilable. ---------------------
+class NetworkPathWarningBox : public StaticDialog
+{
+public:
+	NetworkPathWarningBox() = default;
+
+	void init(HINSTANCE hInst, HWND parent, const std::wstring& path, const char* titleTag = nullptr) {
+		_hInst = hInst;
+		_parent = parent;
+		_networkPath = path;
+		if (titleTag)
+			_titleTag = titleTag;
+	}
+	void destroy() {}
+	intptr_t doDialog(bool isRTL = false);
+	int getClickedButtonId() const {
+		return _clickedButtonId;
+	}
+
+private:
+	int _clickedButtonId = -1;
+	std::wstring _networkPath;
+	std::string _titleTag;
+	HWND _hwndServerWhiteListTip = nullptr;
+	HINSTANCE _hInst = nullptr;
+	HWND _parent = nullptr;
+};
+
+// ---- ScintillaEditView.h: only the language-name table this module reads
+// (both members are declarations only; the definitions stay in
+// ScintillaEditView.cpp). Drop in favour of the real header when
+// ScintillaEditView.h becomes seam-compilable. -----------------------------
+struct LanguageNameInfo
+{
+	const wchar_t* _langName = nullptr;
+	const wchar_t* _shortName = nullptr;
+	const wchar_t* _longName = nullptr;
+	LangType _langID = L_TEXT;
+	const char* _lexerID = nullptr;
+};
+
+class ScintillaEditView
+{
+public:
+	static LanguageNameInfo _langNameInfoArray[L_EXTERNAL + 1];
+};
+
+#include <atomic>
+#include <clocale>
+#include <cwctype>
+#include <filesystem>
+#include <fontconfig/fontconfig.h> // the installed-font list of EnumFontFamiliesEx
+#include <langinfo.h>
+#include <unordered_map>
+#include <unistd.h>
+
+#include "UserDefineResource.h" // the IDC_* / SCE_USER_* constants GlobalMappers' constructor fills its maps from (standalone #defines, no Windows dependency)
+#include "sha-256.h" // portable SHA-256, the same source Common.cpp uses
+
+// ---- localization.h's NativeLangSpeaker: only the members this module
+// calls. localization.h itself cannot be included here: its local
+// string2wstring declarations collide with Common.h's (recorded in
+// localization.h). Declaration only; the definition stays in
+// localization.cpp. Drop in favour of the real header when localization.h
+// becomes seam-compilable. ------------------------------------------------
+class NativeLangSpeaker
+{
+public:
+	std::wstring getLocalizedStrFromID(const char* strID, const std::wstring& defaultString) const;
+	bool isRTL() const;
+	int messageBox(const char* msgBoxTagName, HWND hWnd, const wchar_t* defaultMessage, const wchar_t* defaultTitle, int msgBoxType, int intInfo = 0, const wchar_t* strInfo = nullptr) const;
+};
+
+// ---- Notepad_plus.h's exit flag (declared there as
+// `extern std::atomic<bool> g_bNppExitFlag;`, defined in NppBigSwitch.cpp).
+// Same spelling and type; a declaration only. Drop in favour of the real
+// header when Notepad_plus.h becomes seam-compilable.
+// -----------------------------------------------------------------------
+extern std::atomic<bool> g_bNppExitFlag;
+
+// ---- UserDefineDialog.h's GlobalMappers / globalMappper(): the UDL
+// keyword/style-name tables this module reads when it feeds the UDL
+// definitions. The class and its constructor are copied verbatim (the
+// constructor is inline in the original header and only fills the maps from
+// SciLexer.h / resource.h constants, both includable here); the function
+// itself is a declaration only -- its definition stays in
+// UserDefineDialog.cpp. Drop in favour of the real header when
+// UserDefineDialog.h becomes seam-compilable.
+// -----------------------------------------------------------------------
+class GlobalMappers
+{
+public:
+
+	std::unordered_map<std::string, int> keywordIdMapper;
+	std::unordered_map<int, std::string> keywordNameMapper;
+
+	std::unordered_map<std::string, int> styleIdMapper;
+	std::unordered_map<int, std::string> styleNameMapper;
+
+	std::unordered_map<std::string, int> temp;
+	std::unordered_map<std::string, int>::iterator iter;
+
+	std::unordered_map<int, int> nestingMapper;
+	std::unordered_map<int, int> dialogMapper;
+	std::unordered_map<int, std::string> setLexerMapper;
+
+	// only default constructor is needed
+	GlobalMappers()
+	{
+		// pre 2.0
+		temp["Operators"]                     = SCE_USER_KWLIST_OPERATORS1;
+		temp["Folder+"]                       = SCE_USER_KWLIST_FOLDERS_IN_CODE1_OPEN;
+		temp["Folder-"]                       = SCE_USER_KWLIST_FOLDERS_IN_CODE1_CLOSE;
+		temp["Words1"]                        = SCE_USER_KWLIST_KEYWORDS1;
+		temp["Words2"]                        = SCE_USER_KWLIST_KEYWORDS2;
+		temp["Words3"]                        = SCE_USER_KWLIST_KEYWORDS3;
+		temp["Words4"]                        = SCE_USER_KWLIST_KEYWORDS4;
+
+		// in case of duplicate entries, newer string should overwrite old one !
+		for (iter = temp.begin(); iter != temp.end(); ++iter)
+			keywordNameMapper[iter->second] = iter->first;
+		keywordIdMapper.insert(temp.begin(), temp.end());
+		temp.clear();
+
+		// 2.0
+		temp["Comments"]                      = SCE_USER_KWLIST_COMMENTS;
+		temp["Numbers, additional"]           = SCE_USER_KWLIST_NUMBER_RANGE;
+		temp["Numbers, prefixes"]             = SCE_USER_KWLIST_NUMBER_PREFIX2;
+		temp["Numbers, extras with prefixes"] = SCE_USER_KWLIST_NUMBER_EXTRAS2;
+		temp["Numbers, suffixes"]             = SCE_USER_KWLIST_NUMBER_SUFFIX2;
+		temp["Operators1"]                    = SCE_USER_KWLIST_OPERATORS1;
+		temp["Operators2"]                    = SCE_USER_KWLIST_OPERATORS2;
+		temp["Folders in code1, open"]        = SCE_USER_KWLIST_FOLDERS_IN_CODE1_OPEN;
+		temp["Folders in code1, middle"]      = SCE_USER_KWLIST_FOLDERS_IN_CODE1_MIDDLE;
+		temp["Folders in code1, close"]       = SCE_USER_KWLIST_FOLDERS_IN_CODE1_CLOSE;
+		temp["Folders in code2, open"]        = SCE_USER_KWLIST_FOLDERS_IN_CODE2_OPEN;
+		temp["Folders in code2, middle"]      = SCE_USER_KWLIST_FOLDERS_IN_CODE2_MIDDLE;
+		temp["Folders in code2, close"]       = SCE_USER_KWLIST_FOLDERS_IN_CODE2_CLOSE;
+		temp["Folders in comment, open"]      = SCE_USER_KWLIST_FOLDERS_IN_COMMENT_OPEN;
+		temp["Folders in comment, middle"]    = SCE_USER_KWLIST_FOLDERS_IN_COMMENT_MIDDLE;
+		temp["Folders in comment, close"]     = SCE_USER_KWLIST_FOLDERS_IN_COMMENT_CLOSE;
+		temp["Keywords1"]                     = SCE_USER_KWLIST_KEYWORDS1;
+		temp["Keywords2"]                     = SCE_USER_KWLIST_KEYWORDS2;
+		temp["Keywords3"]                     = SCE_USER_KWLIST_KEYWORDS3;
+		temp["Keywords4"]                     = SCE_USER_KWLIST_KEYWORDS4;
+		temp["Keywords5"]                     = SCE_USER_KWLIST_KEYWORDS5;
+		temp["Keywords6"]                     = SCE_USER_KWLIST_KEYWORDS6;
+		temp["Keywords7"]                     = SCE_USER_KWLIST_KEYWORDS7;
+		temp["Keywords8"]                     = SCE_USER_KWLIST_KEYWORDS8;
+		temp["Delimiters"]                    = SCE_USER_KWLIST_DELIMITERS;
+
+		// in case of duplicate entries, newer string should overwrite old one !
+		for (iter = temp.begin(); iter != temp.end(); ++iter)
+			keywordNameMapper[iter->second] = iter->first;
+		keywordIdMapper.insert(temp.begin(), temp.end());
+		temp.clear();
+
+		// 2.1
+		temp["Numbers, prefix1"]              = SCE_USER_KWLIST_NUMBER_PREFIX1;
+		temp["Numbers, prefix2"]              = SCE_USER_KWLIST_NUMBER_PREFIX2;
+		temp["Numbers, extras1"]              = SCE_USER_KWLIST_NUMBER_EXTRAS1;
+		temp["Numbers, extras2"]              = SCE_USER_KWLIST_NUMBER_EXTRAS2;
+		temp["Numbers, suffix1"]              = SCE_USER_KWLIST_NUMBER_SUFFIX1;
+		temp["Numbers, suffix2"]              = SCE_USER_KWLIST_NUMBER_SUFFIX2;
+		temp["Numbers, range"]                = SCE_USER_KWLIST_NUMBER_RANGE;
+
+		// in case of duplicate entries, newer string should overwrite old one !
+		for (iter = temp.begin(); iter != temp.end(); ++iter)
+			keywordNameMapper[iter->second] = iter->first;
+		keywordIdMapper.insert(temp.begin(), temp.end());
+		temp.clear();
+
+		// pre 2.0
+		temp["FOLDEROPEN"]           = SCE_USER_STYLE_FOLDER_IN_CODE1;
+		temp["FOLDERCLOSE"]          = SCE_USER_STYLE_FOLDER_IN_CODE1;
+		temp["KEYWORD1"]             = SCE_USER_STYLE_KEYWORD1;
+		temp["KEYWORD2"]             = SCE_USER_STYLE_KEYWORD2;
+		temp["KEYWORD3"]             = SCE_USER_STYLE_KEYWORD3;
+		temp["KEYWORD4"]             = SCE_USER_STYLE_KEYWORD4;
+		temp["COMMENT"]              = SCE_USER_STYLE_COMMENT;
+		temp["COMMENT LINE"]         = SCE_USER_STYLE_COMMENTLINE;
+		temp["NUMBER"]               = SCE_USER_STYLE_NUMBER;
+		temp["OPERATOR"]             = SCE_USER_STYLE_OPERATOR;
+		temp["DELIMINER1"]           = SCE_USER_STYLE_DELIMITER1;
+		temp["DELIMINER2"]           = SCE_USER_STYLE_DELIMITER2;
+		temp["DELIMINER3"]           = SCE_USER_STYLE_DELIMITER3;
+
+		// in case of duplicate entries, newer string should overwrite old one !
+		for (iter = temp.begin(); iter != temp.end(); ++iter)
+			styleNameMapper[iter->second] = iter->first;
+		styleIdMapper.insert(temp.begin(), temp.end());
+		temp.clear();
+
+		// post 2.0
+		temp["DEFAULT"]              = SCE_USER_STYLE_DEFAULT;
+		temp["COMMENTS"]             = SCE_USER_STYLE_COMMENT;
+		temp["LINE COMMENTS"]        = SCE_USER_STYLE_COMMENTLINE;
+		temp["NUMBERS"]              = SCE_USER_STYLE_NUMBER;
+		temp["KEYWORDS1"]            = SCE_USER_STYLE_KEYWORD1;
+		temp["KEYWORDS2"]            = SCE_USER_STYLE_KEYWORD2;
+		temp["KEYWORDS3"]            = SCE_USER_STYLE_KEYWORD3;
+		temp["KEYWORDS4"]            = SCE_USER_STYLE_KEYWORD4;
+		temp["KEYWORDS5"]            = SCE_USER_STYLE_KEYWORD5;
+		temp["KEYWORDS6"]            = SCE_USER_STYLE_KEYWORD6;
+		temp["KEYWORDS7"]            = SCE_USER_STYLE_KEYWORD7;
+		temp["KEYWORDS8"]            = SCE_USER_STYLE_KEYWORD8;
+		temp["OPERATORS"]            = SCE_USER_STYLE_OPERATOR;
+		temp["FOLDER IN CODE1"]      = SCE_USER_STYLE_FOLDER_IN_CODE1;
+		temp["FOLDER IN CODE2"]      = SCE_USER_STYLE_FOLDER_IN_CODE2;
+		temp["FOLDER IN COMMENT"]    = SCE_USER_STYLE_FOLDER_IN_COMMENT;
+		temp["DELIMITERS1"]          = SCE_USER_STYLE_DELIMITER1;
+		temp["DELIMITERS2"]          = SCE_USER_STYLE_DELIMITER2;
+		temp["DELIMITERS3"]          = SCE_USER_STYLE_DELIMITER3;
+		temp["DELIMITERS4"]          = SCE_USER_STYLE_DELIMITER4;
+		temp["DELIMITERS5"]          = SCE_USER_STYLE_DELIMITER5;
+		temp["DELIMITERS6"]          = SCE_USER_STYLE_DELIMITER6;
+		temp["DELIMITERS7"]          = SCE_USER_STYLE_DELIMITER7;
+		temp["DELIMITERS8"]          = SCE_USER_STYLE_DELIMITER8;
+
+		// in case of duplicate entries, newer string should overwrite old one !
+		for (iter = temp.begin(); iter != temp.end(); ++iter)
+			styleNameMapper[iter->second] = iter->first;
+		styleIdMapper.insert(temp.begin(), temp.end());
+		temp.clear();
+
+		nestingMapper[IDC_STYLER_CHECK_NESTING_DELIMITER1]      = SCE_USER_MASK_NESTING_DELIMITER1;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_DELIMITER2]      = SCE_USER_MASK_NESTING_DELIMITER2;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_DELIMITER3]      = SCE_USER_MASK_NESTING_DELIMITER3;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_DELIMITER4]      = SCE_USER_MASK_NESTING_DELIMITER4;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_DELIMITER5]      = SCE_USER_MASK_NESTING_DELIMITER5;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_DELIMITER6]      = SCE_USER_MASK_NESTING_DELIMITER6;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_DELIMITER7]      = SCE_USER_MASK_NESTING_DELIMITER7;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_DELIMITER8]      = SCE_USER_MASK_NESTING_DELIMITER8;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_COMMENT]         = SCE_USER_MASK_NESTING_COMMENT;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_COMMENT_LINE]    = SCE_USER_MASK_NESTING_COMMENT_LINE;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_KEYWORD1]        = SCE_USER_MASK_NESTING_KEYWORD1;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_KEYWORD2]        = SCE_USER_MASK_NESTING_KEYWORD2;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_KEYWORD3]        = SCE_USER_MASK_NESTING_KEYWORD3;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_KEYWORD4]        = SCE_USER_MASK_NESTING_KEYWORD4;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_KEYWORD5]        = SCE_USER_MASK_NESTING_KEYWORD5;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_KEYWORD6]        = SCE_USER_MASK_NESTING_KEYWORD6;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_KEYWORD7]        = SCE_USER_MASK_NESTING_KEYWORD7;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_KEYWORD8]        = SCE_USER_MASK_NESTING_KEYWORD8;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_OPERATORS1]      = SCE_USER_MASK_NESTING_OPERATORS1;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_OPERATORS2]      = SCE_USER_MASK_NESTING_OPERATORS2;
+		nestingMapper[IDC_STYLER_CHECK_NESTING_NUMBERS]         = SCE_USER_MASK_NESTING_NUMBERS;
+
+		dialogMapper[IDC_NUMBER_PREFIX1_EDIT]           = SCE_USER_KWLIST_NUMBER_PREFIX1;
+		dialogMapper[IDC_NUMBER_PREFIX2_EDIT]           = SCE_USER_KWLIST_NUMBER_PREFIX2;
+		dialogMapper[IDC_NUMBER_EXTRAS1_EDIT]           = SCE_USER_KWLIST_NUMBER_EXTRAS1;
+		dialogMapper[IDC_NUMBER_EXTRAS2_EDIT]           = SCE_USER_KWLIST_NUMBER_EXTRAS2;
+		dialogMapper[IDC_NUMBER_SUFFIX1_EDIT]           = SCE_USER_KWLIST_NUMBER_SUFFIX1;
+		dialogMapper[IDC_NUMBER_SUFFIX2_EDIT]           = SCE_USER_KWLIST_NUMBER_SUFFIX2;
+		dialogMapper[IDC_NUMBER_RANGE_EDIT]             = SCE_USER_KWLIST_NUMBER_RANGE;
+
+		dialogMapper[IDC_FOLDER_IN_CODE1_OPEN_EDIT]     = SCE_USER_KWLIST_FOLDERS_IN_CODE1_OPEN;
+		dialogMapper[IDC_FOLDER_IN_CODE1_MIDDLE_EDIT]   = SCE_USER_KWLIST_FOLDERS_IN_CODE1_MIDDLE;
+		dialogMapper[IDC_FOLDER_IN_CODE1_CLOSE_EDIT]    = SCE_USER_KWLIST_FOLDERS_IN_CODE1_CLOSE;
+		dialogMapper[IDC_FOLDER_IN_CODE2_OPEN_EDIT]     = SCE_USER_KWLIST_FOLDERS_IN_CODE2_OPEN;
+		dialogMapper[IDC_FOLDER_IN_CODE2_MIDDLE_EDIT]   = SCE_USER_KWLIST_FOLDERS_IN_CODE2_MIDDLE;
+		dialogMapper[IDC_FOLDER_IN_CODE2_CLOSE_EDIT]    = SCE_USER_KWLIST_FOLDERS_IN_CODE2_CLOSE;
+		dialogMapper[IDC_FOLDER_IN_COMMENT_OPEN_EDIT]   = SCE_USER_KWLIST_FOLDERS_IN_COMMENT_OPEN;
+		dialogMapper[IDC_FOLDER_IN_COMMENT_MIDDLE_EDIT] = SCE_USER_KWLIST_FOLDERS_IN_COMMENT_MIDDLE;
+		dialogMapper[IDC_FOLDER_IN_COMMENT_CLOSE_EDIT]  = SCE_USER_KWLIST_FOLDERS_IN_COMMENT_CLOSE;
+
+		dialogMapper[IDC_KEYWORD1_EDIT]                 = SCE_USER_KWLIST_KEYWORDS1;
+		dialogMapper[IDC_KEYWORD2_EDIT]                 = SCE_USER_KWLIST_KEYWORDS2;
+		dialogMapper[IDC_KEYWORD3_EDIT]                 = SCE_USER_KWLIST_KEYWORDS3;
+		dialogMapper[IDC_KEYWORD4_EDIT]                 = SCE_USER_KWLIST_KEYWORDS4;
+		dialogMapper[IDC_KEYWORD5_EDIT]                 = SCE_USER_KWLIST_KEYWORDS5;
+		dialogMapper[IDC_KEYWORD6_EDIT]                 = SCE_USER_KWLIST_KEYWORDS6;
+		dialogMapper[IDC_KEYWORD7_EDIT]                 = SCE_USER_KWLIST_KEYWORDS7;
+		dialogMapper[IDC_KEYWORD8_EDIT]                 = SCE_USER_KWLIST_KEYWORDS8;
+
+		setLexerMapper[SCE_USER_KWLIST_COMMENTS]                = "userDefine.comments";
+		setLexerMapper[SCE_USER_KWLIST_DELIMITERS]              = "userDefine.delimiters";
+		setLexerMapper[SCE_USER_KWLIST_OPERATORS1]              = "userDefine.operators1";
+		setLexerMapper[SCE_USER_KWLIST_NUMBER_PREFIX1]          = "userDefine.numberPrefix1";
+		setLexerMapper[SCE_USER_KWLIST_NUMBER_PREFIX2]          = "userDefine.numberPrefix2";
+		setLexerMapper[SCE_USER_KWLIST_NUMBER_EXTRAS1]          = "userDefine.numberExtras1";
+		setLexerMapper[SCE_USER_KWLIST_NUMBER_EXTRAS2]          = "userDefine.numberExtras2";
+		setLexerMapper[SCE_USER_KWLIST_NUMBER_SUFFIX1]          = "userDefine.numberSuffix1";
+		setLexerMapper[SCE_USER_KWLIST_NUMBER_SUFFIX2]          = "userDefine.numberSuffix2";
+		setLexerMapper[SCE_USER_KWLIST_NUMBER_RANGE]            = "userDefine.numberRange";
+		setLexerMapper[SCE_USER_KWLIST_FOLDERS_IN_CODE1_OPEN]   = "userDefine.foldersInCode1Open";
+		setLexerMapper[SCE_USER_KWLIST_FOLDERS_IN_CODE1_MIDDLE] = "userDefine.foldersInCode1Middle";
+		setLexerMapper[SCE_USER_KWLIST_FOLDERS_IN_CODE1_CLOSE]  = "userDefine.foldersInCode1Close";
+	}
+};
+
+GlobalMappers & globalMappper();
+
+// ---- Win32 value constants the portable branches pass to the shadowed
+// calls or compare against (SDK values; the seam deliberately leaves them
+// undefined -- same precedent as Buffer.cpp's and NppIO.cpp's Linux
+// blocks). Drop in favour of the real Windows headers when they become
+// seam-compilable. --------------------------------------------------------
+#ifndef MB_OK
+#define MB_OK 0x00000000L
+#endif
+#ifndef MB_OKCANCEL
+#define MB_OKCANCEL 0x00000001L
+#endif
+#ifndef MB_YESNO
+#define MB_YESNO 0x00000004L
+#endif
+#ifndef MB_YESNOCANCEL
+#define MB_YESNOCANCEL 0x00000003L
+#endif
+#ifndef MB_APPLMODAL
+#define MB_APPLMODAL 0x00000000L
+#endif
+#ifndef MB_ICONWARNING
+#define MB_ICONWARNING 0x00000030L
+#endif
+#ifndef MB_ICONSTOP
+#define MB_ICONSTOP 0x00000010L
+#endif
+#ifndef MB_ICONERROR
+#define MB_ICONERROR 0x00000010L
+#endif
+#ifndef MB_ICONQUESTION
+#define MB_ICONQUESTION 0x00000020L
+#endif
+#ifndef MB_ICONEXCLAMATION
+#define MB_ICONEXCLAMATION 0x00000030L
+#endif
+#ifndef MB_ICONHAND
+#define MB_ICONHAND 0x00000010L
+#endif
+#ifndef MB_TOPMOST
+#define MB_TOPMOST 0x00040000L
+#endif
+#ifndef MB_SETFOREGROUND
+#define MB_SETFOREGROUND 0x00010000L
+#endif
+#ifndef MB_RIGHT
+#define MB_RIGHT 0x00080000L
+#endif
+#ifndef MB_RTLREADING
+#define MB_RTLREADING 0x00100000L
+#endif
+#ifndef IDOK
+#define IDOK 1
+#endif
+#ifndef IDCANCEL
+#define IDCANCEL 2
+#endif
+#ifndef IDYES
+#define IDYES 6
+#endif
+#ifndef IDNO
+#define IDNO 7
+#endif
+#ifndef IDRETRY
+#define IDRETRY 10
+#endif
+#ifndef IDIGNORE
+#define IDIGNORE 5
+#endif
+
+// The virtual-key values of the Win32 SDK. They are pure data here: the
+// key-definition tables below persist them into config.xml and the shortcut
+// mapping is platform-independent (keys.h already defines VK_A..VK_Z and
+// VK_0..VK_9 the same way; drop in favour of the real Windows headers when
+// they become seam-compilable).
+#ifndef VK_BACK
+#define VK_BACK 0x08
+#endif
+#ifndef VK_TAB
+#define VK_TAB 0x09
+#endif
+#ifndef VK_RETURN
+#define VK_RETURN 0x0D
+#endif
+#ifndef VK_CAPITAL
+#define VK_CAPITAL 0x14
+#endif
+#ifndef VK_ESCAPE
+#define VK_ESCAPE 0x1B
+#endif
+#ifndef VK_SPACE
+#define VK_SPACE 0x20
+#endif
+#ifndef VK_PRIOR
+#define VK_PRIOR 0x21
+#endif
+#ifndef VK_NEXT
+#define VK_NEXT 0x22
+#endif
+#ifndef VK_END
+#define VK_END 0x23
+#endif
+#ifndef VK_HOME
+#define VK_HOME 0x24
+#endif
+#ifndef VK_LEFT
+#define VK_LEFT 0x25
+#endif
+#ifndef VK_UP
+#define VK_UP 0x26
+#endif
+#ifndef VK_RIGHT
+#define VK_RIGHT 0x27
+#endif
+#ifndef VK_DOWN
+#define VK_DOWN 0x28
+#endif
+#ifndef VK_INSERT
+#define VK_INSERT 0x2D
+#endif
+#ifndef VK_DELETE
+#define VK_DELETE 0x2E
+#endif
+#ifndef VK_MULTIPLY
+#define VK_MULTIPLY 0x6A
+#endif
+#ifndef VK_ADD
+#define VK_ADD 0x6B
+#endif
+#ifndef VK_SUBTRACT
+#define VK_SUBTRACT 0x6D
+#endif
+#ifndef VK_DIVIDE
+#define VK_DIVIDE 0x6F
+#endif
+#ifndef VK_F1
+#define VK_F1 0x70
+#endif
+#ifndef VK_F2
+#define VK_F2 0x71
+#endif
+#ifndef VK_F3
+#define VK_F3 0x72
+#endif
+#ifndef VK_F4
+#define VK_F4 0x73
+#endif
+#ifndef VK_F5
+#define VK_F5 0x74
+#endif
+#ifndef VK_F6
+#define VK_F6 0x75
+#endif
+#ifndef VK_F7
+#define VK_F7 0x76
+#endif
+#ifndef VK_F8
+#define VK_F8 0x77
+#endif
+#ifndef VK_F9
+#define VK_F9 0x78
+#endif
+#ifndef VK_F10
+#define VK_F10 0x79
+#endif
+#ifndef VK_F11
+#define VK_F11 0x7A
+#endif
+#ifndef VK_F12
+#define VK_F12 0x7B
+#endif
+#ifndef VK_NUMPAD0
+#define VK_NUMPAD0 0x60
+#endif
+#ifndef VK_NUMPAD1
+#define VK_NUMPAD1 0x61
+#endif
+#ifndef VK_NUMPAD2
+#define VK_NUMPAD2 0x62
+#endif
+#ifndef VK_NUMPAD3
+#define VK_NUMPAD3 0x63
+#endif
+#ifndef VK_NUMPAD4
+#define VK_NUMPAD4 0x64
+#endif
+#ifndef VK_NUMPAD5
+#define VK_NUMPAD5 0x65
+#endif
+#ifndef VK_NUMPAD6
+#define VK_NUMPAD6 0x66
+#endif
+#ifndef VK_NUMPAD7
+#define VK_NUMPAD7 0x67
+#endif
+#ifndef VK_NUMPAD8
+#define VK_NUMPAD8 0x68
+#endif
+#ifndef VK_NUMPAD9
+#define VK_NUMPAD9 0x69
+#endif
+#ifndef VK_OEM_1
+#define VK_OEM_1 0xBA
+#endif
+#ifndef VK_OEM_2
+#define VK_OEM_2 0xBF
+#endif
+#ifndef VK_OEM_3
+#define VK_OEM_3 0xC0
+#endif
+#ifndef VK_OEM_4
+#define VK_OEM_4 0xDB
+#endif
+#ifndef VK_OEM_5
+#define VK_OEM_5 0xDC
+#endif
+#ifndef VK_OEM_6
+#define VK_OEM_6 0xDD
+#endif
+#ifndef VK_OEM_7
+#define VK_OEM_7 0xDE
+#endif
+#ifndef VK_OEM_COMMA
+#define VK_OEM_COMMA 0xBC
+#endif
+#ifndef VK_OEM_MINUS
+#define VK_OEM_MINUS 0xBD
+#endif
+#ifndef VK_OEM_PERIOD
+#define VK_OEM_PERIOD 0xBE
+#endif
+#ifndef VK_OEM_PLUS
+#define VK_OEM_PLUS 0xBB
+#endif
+
+// CompareStringOrdinal's result codes (SDK values).
+#ifndef CSTR_LESS_THAN
+#define CSTR_LESS_THAN 1
+#endif
+#ifndef CSTR_EQUAL
+#define CSTR_EQUAL 2
+#endif
+#ifndef CSTR_GREATER_THAN
+#define CSTR_GREATER_THAN 3
+#endif
+
+#ifndef SHGFP_TYPE_CURRENT
+#define SHGFP_TYPE_CURRENT 0
+#endif
+#ifndef CSIDL_DESKTOP
+#define CSIDL_DESKTOP 0x0000
+#endif
+#ifndef CSIDL_PERSONAL
+#define CSIDL_PERSONAL 0x0005
+#endif
+#ifndef CSIDL_FAVORITES
+#define CSIDL_FAVORITES 0x0006
+#endif
+#ifndef CSIDL_PROGRAM_FILES
+#define CSIDL_PROGRAM_FILES 0x0026
+#endif
+#ifndef CSIDL_APPDATA
+#define CSIDL_APPDATA 0x001A
+#endif
+#ifndef CSIDL_LOCAL_APPDATA
+#define CSIDL_LOCAL_APPDATA 0x001C
+#endif
+#ifndef CSIDL_COMMON_APPDATA
+#define CSIDL_COMMON_APPDATA 0x0023
+#endif
+
+#ifndef S_OK
+#define S_OK ((HRESULT)0L)
+#endif
+#ifndef E_FAIL
+#define E_FAIL ((HRESULT)0x80004005L)
+#endif
+#ifndef STRSAFE_E_INSUFFICIENT_BUFFER
+#define STRSAFE_E_INSUFFICIENT_BUFFER ((HRESULT)0x8007007AL)
+#endif
+
+#ifndef LWA_ALPHA
+#define LWA_ALPHA 0x00000002
+#endif
+#ifndef GWL_EXSTYLE
+#define GWL_EXSTYLE (-20)
+#endif
+#ifndef WS_EX_LAYERED
+#define WS_EX_LAYERED 0x00080000
+#endif
+
+// The value idioms the seam defines LOWORD/HIWORD equivalents of, but not
+// the byte forms (SDK macros; pure packing, no Win32 semantics).
+#ifndef LOBYTE
+#define LOBYTE(w)           (static_cast<BYTE>((static_cast<DWORD>(w)) & 0xff))
+#endif
+#ifndef HIBYTE
+#define HIBYTE(w)           (static_cast<BYTE>(((static_cast<DWORD>(w)) >> 8) & 0xff))
+#endif
+
+// GetFileAttributesEx's info level (SDK value).
+#ifndef GetFileExInfoStandard
+#define GetFileExInfoStandard 0
+#endif
+
+// wcsncpy_s(..., _TRUNCATE): the "copy as many characters as fit" request
+// of the bounded-copy contract (SDK value).
+#ifndef _TRUNCATE
+#define _TRUNCATE (static_cast<size_t>(-1))
+#endif
+
+// The LOGFONT charset value of the "all charsets" font enumeration (SDK
+// value; a pure data constant, not a Win32 call).
+#ifndef DEFAULT_CHARSET
+#define DEFAULT_CHARSET 1
+#endif
+
+// ReplaceFile / MoveFileEx's behavior flags (SDK values; the portable
+// implementations accept and document them, rename being the atomic
+// replace both contracts reduce to).
+#ifndef REPLACEFILE_IGNORE_MERGE_ERRORS
+#define REPLACEFILE_IGNORE_MERGE_ERRORS 0x00000002
+#endif
+#ifndef REPLACEFILE_IGNORE_ACL_ERRORS
+#define REPLACEFILE_IGNORE_ACL_ERRORS 0x00000004
+#endif
+#ifndef MOVEFILE_REPLACE_EXISTING
+#define MOVEFILE_REPLACE_EXISTING 0x00000001
+#endif
+#ifndef MOVEFILE_COPY_ALLOWED
+#define MOVEFILE_COPY_ALLOWED 0x00000002
+#endif
+#ifndef MOVEFILE_WRITE_THROUGH
+#define MOVEFILE_WRITE_THROUGH 0x00000008
+#endif
+
+// MonitorFromWindow's search flags (SDK values; pure data, read by the
+// portable MonitorFromWindow stub's signature).
+#ifndef MONITOR_DEFAULTTONEAREST
+#define MONITOR_DEFAULTTONEAREST 0x00000002
+#endif
+#ifndef MONITOR_DEFAULTTONULL
+#define MONITOR_DEFAULTTONULL 0x00000000
+#endif
+
+// The menu-flag values the DynamicMenu builders pass (SDK values; the
+// portable menu functions below accept the same spelling).
+#ifndef MF_BYPOSITION
+#define MF_BYPOSITION 0x00000400
+#endif
+#ifndef MF_BYCOMMAND
+#define MF_BYCOMMAND 0x00000000
+#endif
+#ifndef MF_POPUP
+#define MF_POPUP 0x00000010
+#endif
+#ifndef MF_SEPARATOR
+#define MF_SEPARATOR 0x00000800
+#endif
+
+// PBOOL: pointer to a BOOL, as WinDef.h typedefs it (the Wow64 redirection
+// function pointer type spells it).
+typedef BOOL* PBOOL;
+
+// ENUMLOGFONTEX: the SDK's LOGFONT wrapper that EnumFontFamExProc casts its
+// first argument to; the callback only reads elfLogFont.lfFaceName, so the
+// portable definition needs the wrapper layout only to that extent.
+struct ENUMLOGFONTEX
+{
+    LOGFONT elfLogFont;
+};
+
+// =========================================================================
+// =========================================================================
+// Linux port block, part 2 -- portable helpers for the Win32 calls the
+// portable branches make. The Windows branches keep the original calls
+// byte-identical; these only serve the Linux branches (same layout as the
+// Buffer.cpp and NppIO.cpp adoptions).
+//
+// The helpers carry the exact Win32 spelling and signature of the calls
+// whose portable branches use them, so the call sites below are
+// byte-identical to the Windows build. They are free functions at global
+// scope -- not anonymous-namespace members -- because the ::-qualified call
+// sites below must find them, and qualified lookup of a name that exists at
+// global scope (the seam declares the same names) never falls through to an
+// unnamed namespace. They are `static`, so their linkage stays
+// translation-unit-local exactly as an anonymous-namespace definition would
+// have been.
+// =========================================================================
+
+	// _wcsicmp(): case-insensitive compare in the current C locale's case
+	// folding (POSIX wcscasecmp; same rule the Buffer.cpp port uses).
+	[[maybe_unused]] static int _wcsicmp(const wchar_t* a, const wchar_t* b)
+	{
+		return ::wcscasecmp(a, b);
+	}
+
+	// _wcsnicmp(): the bounded form of the same comparison (POSIX
+	// wcsncasecmp).
+	[[maybe_unused]] static int _wcsnicmp(const wchar_t* a, const wchar_t* b, size_t count)
+	{
+		return ::wcsncasecmp(a, b, count);
+	}
+
+	// _stricmp(): case-insensitive compare of narrow strings (POSIX
+	// strcasecmp; the same pure-ASCII comparison localization.cpp adopted).
+	[[maybe_unused]] static int _stricmp(const char* a, const char* b)
+	{
+		return ::strcasecmp(a, b);
+	}
+
+	// PathFindFileName(): skips past the last path separator; both separators
+	// are accepted because the port may still carry Windows-style paths
+	// (same rule as NppIO.cpp's helper).
+	[[maybe_unused]] static wchar_t* PathFindFileName(const wchar_t* path)
+	{
+		const wchar_t* lastSep = nullptr;
+		for (const wchar_t* p = path; *p; ++p)
+			if (*p == L'\\' || *p == L'/')
+				lastSep = p;
+		return const_cast<wchar_t*>(lastSep ? lastSep + 1 : path);
+	}
+
+	// PathFindFileNameW(): the wide entry point of the same operation; the
+	// seam's declaration carries an extra out-parameter the call sites here
+	// do not use (they read the returned pointer), so the portable answer
+	// matches the call sites' one-argument form.
+	[[maybe_unused]] static wchar_t* PathFindFileNameW(const wchar_t* path)
+	{
+		return PathFindFileName(path);
+	}
+
+	// PathRemoveExtension(): removes the extension of the last component in
+	// place (the same rule the Common.cpp path helpers document).
+	[[maybe_unused]] static BOOL PathRemoveExtension(wchar_t* path)
+	{
+		if (!path)
+			return FALSE;
+		const wchar_t* base = PathFindFileName(path);
+		const wchar_t* dot = nullptr;
+		for (const wchar_t* p = base; *p; ++p)
+			if (*p == L'.')
+				dot = p;
+		if (dot && dot != base)
+			const_cast<wchar_t*&>(dot)[0] = L'\0';
+		return TRUE;
+	}
+
+	// PathRemoveFileSpec(): drops the last path component (and the separator
+	// before it) in place. Both separators are accepted, because the port may
+	// still carry Windows-style paths and this module's own
+	// GetModuleFileName answer is a POSIX path (Common.h's
+	// pathRemoveFileSpec scans backslashes only, so it cannot serve this
+	// contract on POSIX input). The Win32 answers it reproduces:
+	// "C:foo.bar" -> "C:" (the drive-relative form), FALSE when there is
+	// nothing to remove (a bare filename).
+	[[maybe_unused]] static BOOL PathRemoveFileSpec(wchar_t* path)
+	{
+		if (!path)
+			return FALSE;
+		const size_t len = std::wcslen(path);
+		size_t lastSep = len;
+		for (size_t i = 0; i < len; ++i)
+			if (path[i] == L'\\' || path[i] == L'/')
+				lastSep = i;
+		if (lastSep == len)
+		{
+			// no separator: "C:foo.bar" becomes "C:" (the Win32 answer), and
+			// anything else has nothing to remove
+			if (len >= 2 && path[1] == L':')
+				path[2] = L'\0';
+			return FALSE;
+		}
+		if (lastSep == 2 && path[1] == L':' && len >= 3)
+			path[3] = L'\0'; // "C:\\foo.exe" stays "C:\\"
+		else if (lastSep == 0 && len > 1)
+			path[1] = L'\0'; // "\\foo.exe" stays "\\"
+		else
+			path[lastSep] = L'\0';
+		return TRUE;
+	}
+
+	// PathCanonicalize(): normalizes "." and ".." without touching the disk;
+	// lexically_normal is the same visible contract (same rule the NppIO.cpp
+	// port documents for GetFullPathName).
+	[[maybe_unused]] static BOOL PathCanonicalize(wchar_t* dst, const wchar_t* src)
+	{
+		if (!dst || !src)
+			return FALSE;
+		const std::filesystem::path normalized = std::filesystem::path(src).lexically_normal();
+		std::wstring normalizedW = string2wstring(normalized.string(), CP_UTF8);
+		if (normalizedW.size() + 1 > MAX_PATH)
+			return FALSE;
+		std::wcsncpy(dst, normalizedW.c_str(), normalizedW.size() + 1);
+		return TRUE;
+	}
+
+	// StringCchCopyW(): bounded copy that always NUL-terminates, truncating
+	// the source when the destination is too small (the documented
+	// StringCch contract); S_OK on success,
+	// STRSAFE_E_INSUFFICIENT_BUFFER on truncation.
+	[[maybe_unused]] static HRESULT StringCchCopyW(wchar_t* dest, size_t cchDest, const wchar_t* src)
+	{
+		if (!dest || cchDest == 0 || cchDest > 0x7FFFFFFF)
+			return STRSAFE_E_INSUFFICIENT_BUFFER;
+		const size_t srcLen = std::wcslen(src);
+		if (srcLen >= cchDest)
+		{
+			std::wcsncpy(dest, src, cchDest - 1);
+			dest[cchDest - 1] = L'\0';
+			return STRSAFE_E_INSUFFICIENT_BUFFER;
+		}
+		std::wcsncpy(dest, src, srcLen + 1);
+		return S_OK;
+	}
+
+	// wcscpy_s(dest, src): the two-argument convenience form; the bounded
+	// always-terminating copy of the three-argument one (the destination
+	// size comes from the array bound).
+	template <size_t destSize>
+	[[maybe_unused]] static int wcscpy_s(wchar_t (&dest)[destSize], const wchar_t* src)
+	{
+		return StringCchCopyW(dest, destSize, src) == S_OK ? 0 : STRSAFE_E_INSUFFICIENT_BUFFER;
+	}
+
+	// wcsncpy_s(dest, destsz, src, count): bounded copy that always
+	// NUL-terminates and keeps the valid prefix on truncation; count is the
+	// number of characters to copy, _TRUNCATE meaning "as many as fit".
+	[[maybe_unused]] static int wcsncpy_s(wchar_t* dest, size_t destSize, const wchar_t* src, size_t count)
+	{
+		if (!dest || destSize == 0)
+			return STRSAFE_E_INSUFFICIENT_BUFFER;
+		size_t srcLen = std::wcslen(src);
+		if (count != _TRUNCATE && count < srcLen)
+			srcLen = count;
+		if (srcLen >= destSize)
+			srcLen = destSize - 1; // _TRUNCATE keeps the valid prefix
+		std::wcsncpy(dest, src, srcLen);
+		dest[srcLen] = L'\0';
+		return 0;
+	}
+
+	// GetModuleFileName(NULL, ...): the executable path of this process
+	// (/proc/self/exe on Linux), answering the same "length in TCHARs"
+	// contract; an overlong path is kept as a valid truncated prefix (same
+	// rule as NppIO.cpp's helper).
+	[[maybe_unused]] static DWORD GetModuleFileName(HMODULE hModule, wchar_t* buffer, DWORD nSize)
+	{
+		(void)hModule; // NULL is the only form this module passes
+		if (!buffer || nSize == 0)
+			return 0;
+		char exePath[4096]{};
+		const ssize_t len = ::readlink("/proc/self/exe", exePath, sizeof(exePath) - 1);
+		if (len <= 0)
+			return 0;
+		exePath[len] = '\0';
+		const std::wstring exePathW = string2wstring(exePath, CP_UTF8);
+		if (exePathW.size() + 1 > nSize)
+		{
+			std::wcsncpy(buffer, exePathW.c_str(), nSize - 1);
+			buffer[nSize - 1] = L'\0';
+			return static_cast<DWORD>(nSize - 1);
+		}
+		std::wcsncpy(buffer, exePathW.c_str(), exePathW.size() + 1);
+		return static_cast<DWORD>(exePathW.size());
+	}
+
+	// GetCurrentDirectory(): the process working directory (getcwd), with the
+	// Win32 return contract (length in wchar_t of the copied string, the
+	// required buffer size when the buffer is too small, 0 on failure).
+	[[maybe_unused]] static DWORD GetCurrentDirectory(DWORD nBufferLength, wchar_t* buffer)
+	{
+		char cwd[4096]{};
+		if (!::getcwd(cwd, sizeof(cwd) - 1))
+			return 0;
+		const std::wstring cwdW = string2wstring(cwd, CP_UTF8);
+		if (cwdW.size() + 1 > nBufferLength)
+			return static_cast<DWORD>(cwdW.size() + 1); // required size, buffer untouched
+		if (buffer)
+			std::wcsncpy(buffer, cwdW.c_str(), cwdW.size() + 1);
+		return static_cast<DWORD>(cwdW.size());
+	}
+
+	// GetFullPathNameW(): resolves a relative path against the current working
+	// directory without touching the disk (Windows does the same); the return
+	// contract is the Win32 one (length in wchar_t of the copied string, the
+	// required buffer size when the buffer is too small, 0 on failure). Same
+	// rule as NppIO.cpp's helper.
+	[[maybe_unused]] static DWORD GetFullPathNameW(const wchar_t* fileName, DWORD nBufferLength, wchar_t* buffer, LPWSTR* lpFilePart)
+	{
+		(void)lpFilePart; // the call sites pass NULL
+		std::error_code ec;
+		std::filesystem::path resolved = std::filesystem::absolute(std::filesystem::path(fileName), ec).lexically_normal();
+		if (ec)
+			resolved = std::filesystem::path(fileName);
+		// POSIX paths are byte strings; the same UTF-8 decode used everywhere
+		// else widens them (Common.h's string2wstring).
+		std::wstring resolvedW = string2wstring(resolved.string(), CP_UTF8);
+		if (resolvedW.size() + 1 > nBufferLength)
+			return static_cast<DWORD>(resolvedW.size() + 1); // required size, buffer untouched
+		if (buffer)
+			std::wcsncpy(buffer, resolvedW.c_str(), resolvedW.size() + 1);
+		return static_cast<DWORD>(resolvedW.size());
+	}
+
+	// CompareStringOrdinal(): codepoint-ordinal comparison, case-insensitive
+	// when requested (Windows compares the raw wchar_t values; wcscasecmp in
+	// the C locale is the same simple case folding). Returns CSTR_LESS_THAN /
+	// CSTR_EQUAL / CSTR_GREATER_THAN; a failure (null input) answers 0 like
+	// Windows does.
+	[[maybe_unused]] static int CompareStringOrdinal(const wchar_t* s1, int len1, const wchar_t* s2, int len2, BOOL bIgnoreCase)
+	{
+		if (!s1 || !s2)
+			return 0;
+		std::wstring w1 = (len1 >= 0) ? std::wstring(s1, static_cast<size_t>(len1)) : std::wstring(s1);
+		std::wstring w2 = (len2 >= 0) ? std::wstring(s2, static_cast<size_t>(len2)) : std::wstring(s2);
+		const int res = bIgnoreCase ? ::wcscasecmp(w1.c_str(), w2.c_str()) : std::wcscmp(w1.c_str(), w2.c_str());
+		// Unequal lengths compare by the shared prefix first, like Windows:
+		// when the prefix is equal, the shorter string is the lesser one.
+		if (res == 0 && w1.size() != w2.size())
+			return (w1.size() < w2.size()) ? CSTR_LESS_THAN : CSTR_GREATER_THAN;
+		return (res < 0) ? CSTR_LESS_THAN : ((res > 0) ? CSTR_GREATER_THAN : CSTR_EQUAL);
+	}
+
+	// ExpandEnvironmentStrings(): expands %VAR% references from the process
+	// environment (POSIX getenv answers the same values); an unresolvable
+	// reference stays literal, exactly as Windows leaves it. Returns the
+	// number of wchar_t copied (excluding the terminator), or the required
+	// size when the buffer is too small (buffer untouched), or 0 on failure.
+	[[maybe_unused]] static DWORD ExpandEnvironmentStrings(const wchar_t* src, wchar_t* dst, DWORD size)
+	{
+		if (!src || (!dst && size != 0))
+			return 0;
+		std::wstring result;
+		for (const wchar_t* p = src; *p;)
+		{
+			if (*p == L'%')
+			{
+				const wchar_t* end = std::wcschr(p + 1, L'%');
+				if (end)
+				{
+					const std::wstring name(p + 1, end);
+					const char* val = name.empty() ? nullptr : ::getenv(wstring2string(name, CP_UTF8).c_str());
+					if (val)
+					{
+						result += string2wstring(val, CP_UTF8);
+						p = end + 1;
+						continue;
+					}
+				}
+			}
+			result += *p++;
+		}
+		if (result.size() + 1 > size)
+			return static_cast<DWORD>(result.size() + 1); // required size, buffer untouched
+		if (dst)
+			std::wcsncpy(dst, result.c_str(), result.size() + 1);
+		return static_cast<DWORD>(result.size());
+	}
+
+	// CopyFile / CopyFileW: fs::copy_file with the bFailIfExists contract
+	// (same rule as NppIO.cpp's helper).
+	[[maybe_unused]] static BOOL CopyFile(const wchar_t* source, const wchar_t* destination, BOOL bFailIfExists)
+	{
+		std::error_code ec;
+		const bool copied = std::filesystem::copy_file(std::filesystem::path(source), std::filesystem::path(destination),
+			bFailIfExists ? std::filesystem::copy_options::none : std::filesystem::copy_options::overwrite_existing, ec);
+		return copied && !ec;
+	}
+
+	[[maybe_unused]] static BOOL CopyFileW(const wchar_t* source, const wchar_t* destination, BOOL bFailIfExists)
+	{
+		return CopyFile(source, destination, bFailIfExists);
+	}
+
+	// CreateDirectory(): creates one directory level, answering FALSE when
+	// the target already exists (the Win32 contract; the error kind is
+	// GetLastError()'s business, which the portable branches do not consult).
+	[[maybe_unused]] static BOOL CreateDirectory(const wchar_t* path, LPSECURITY_ATTRIBUTES lpSecurityAttributes)
+	{
+		(void)lpSecurityAttributes; // POSIX ACLs are out of scope here
+		std::error_code ec;
+		const bool created = std::filesystem::create_directory(std::filesystem::path(path), ec);
+		return created && !ec;
+	}
+
+	// DeleteFile(): removes a file, answering FALSE when it cannot be removed
+	// (a missing file is a failure for Windows too).
+	[[maybe_unused]] static BOOL DeleteFile(const wchar_t* path)
+	{
+		std::error_code ec;
+		const bool removed = std::filesystem::remove(std::filesystem::path(path), ec);
+		return removed && !ec;
+	}
+
+	// ReplaceFile(): leaves "replaced" carrying "replacement"'s content,
+	// preserving the replaced content at "backup" when one is named (the
+	// Win32 contract; a failed backup rename answers FALSE before anything
+	// is replaced). POSIX rename is the atomic replace; the flags are the
+	// ACL/merge-error bits, whose semantics have no POSIX equivalent and
+	// whose common cases this reduction answers.
+	[[maybe_unused]] static BOOL ReplaceFile(const wchar_t* replaced, const wchar_t* replacement, const wchar_t* backup, DWORD dwReplacementFlags, LPVOID lpExclude, LPVOID lpReserved)
+	{
+		(void)dwReplacementFlags; // see comment above
+		(void)lpExclude;
+		(void)lpReserved;
+		std::error_code ec;
+		if (backup && backup[0])
+		{
+			std::filesystem::rename(std::filesystem::path(replaced), std::filesystem::path(backup), ec);
+			if (ec)
+				return FALSE;
+		}
+		std::filesystem::rename(std::filesystem::path(replacement), std::filesystem::path(replaced), ec);
+		return !ec;
+	}
+
+	// MoveFileEx(..., MOVEFILE_REPLACE_EXISTING): both leave the destination
+	// carrying the source's content. POSIX rename() is exactly that atomic
+	// replace; a cross-device directory falls back to copy + delete, which
+	// is what MOVEFILE_COPY_ALLOWED does on Windows (same rule as NppIO.cpp's
+	// helper). MOVEFILE_WRITE_THROUGH has no POSIX knob to answer; the rename
+	// itself is ordered.
+	[[maybe_unused]] static BOOL MoveFileEx(const wchar_t* source, const wchar_t* destination, DWORD dwFlags)
+	{
+		(void)dwFlags;
+		std::error_code ec;
+		std::filesystem::rename(std::filesystem::path(source), std::filesystem::path(destination), ec);
+		if (!ec)
+			return TRUE;
+		if (ec == std::errc::cross_device_link)
+		{
+			std::filesystem::copy_file(std::filesystem::path(source), std::filesystem::path(destination), std::filesystem::copy_options::overwrite_existing, ec);
+			if (!ec)
+			{
+				std::filesystem::remove(std::filesystem::path(source), ec);
+				return !ec;
+			}
+		}
+		return FALSE;
+	}
+
+	// GetACP(): the system's ANSI code page. POSIX names it by codeset; the
+	// table below answers the Windows code page number for the codesets a
+	// Linux system actually reports (the UTF-8 answer 65001 is the common
+	// case). An unknown codeset is answered 0 -- "no code page could be
+	// determined" -- rather than pretending to be UTF-8.
+	[[maybe_unused]] static UINT GetACP()
+	{
+		const char* codeset = ::nl_langinfo(CODESET);
+		if (!codeset)
+			return 0;
+		std::string cs = codeset;
+		for (char& c : cs)
+			c = static_cast<char>(::toupper(static_cast<unsigned char>(c)));
+		struct Entry { const char* name; UINT cp; };
+		static constexpr Entry table[] =
+		{
+			{ "UTF-8", 65001 },
+			{ "ANSI_X3.4-1968", 20127 },
+			{ "US-ASCII", 20127 },
+			{ "ISO-8859-1", 28591 }, { "ISO-8859-2", 28592 }, { "ISO-8859-3", 28593 },
+			{ "ISO-8859-4", 28594 }, { "ISO-8859-5", 28595 }, { "ISO-8859-6", 28596 },
+			{ "ISO-8859-7", 28597 }, { "ISO-8859-8", 28598 }, { "ISO-8859-9", 28599 },
+			{ "ISO-8859-13", 28603 }, { "ISO-8859-15", 28605 },
+			{ "CP1250", 1250 }, { "CP1251", 1251 }, { "CP1252", 1252 }, { "CP1253", 1253 },
+			{ "CP1254", 1254 }, { "CP1255", 1255 }, { "CP1256", 1256 }, { "CP1257", 1257 },
+			{ "KOI8-R", 20866 }, { "KOI8-U", 21866 },
+			{ "GB2312", 936 }, { "GB18030", 54936 }, { "BIG5", 950 },
+			{ "SHIFT_JIS", 932 }, { "EUC-JP", 20932 }, { "EUC-KR", 949 },
+		};
+		for (const Entry& e : table)
+		{
+			if (cs == e.name)
+				return e.cp;
+		}
+		return 0;
+	}
+
+	// getMachineGUID(): the stable per-machine identifier the shortcut-file
+	// HMAC is keyed with. The original reads the registry's MachineGuid;
+	// POSIX answers the same contract from /etc/machine-id, trimmed, and the
+	// empty string on failure -- exactly what the original returns when the
+	// registry read fails.
+	[[maybe_unused]] static std::string getMachineGUID()
+	{
+		std::FILE* f = std::fopen("/etc/machine-id", "rb");
+		if (!f)
+			return "";
+		char guid[128]{};
+		const size_t n = std::fread(guid, 1, sizeof(guid) - 1, f);
+		std::fclose(f);
+		guid[n] = '\0';
+		std::string result = guid;
+		while (!result.empty() && (result.back() == '\n' || result.back() == '\r' || result.back() == ' '))
+			result.pop_back();
+		return result;
+	}
+
+	// computeHMAC(): HMAC-SHA-256 (RFC 2104) over the vendored portable
+	// SHA-256 implementation. The hash is deterministic, so unlike the
+	// Windows provider path there is no failure mode to report; the answer is
+	// always the 32-byte MAC.
+	[[maybe_unused]] static std::string computeHMAC(const std::string& key, const std::string& data)
+	{
+		static constexpr size_t blockSize = 64;
+		std::string keyPadded = key;
+		if (keyPadded.size() > blockSize)
+		{
+			uint8_t keyHash[32]{};
+			calc_sha_256(keyHash, keyPadded.data(), keyPadded.size());
+			keyPadded.assign(reinterpret_cast<char*>(keyHash), 32);
+		}
+		keyPadded.resize(blockSize, '\0');
+
+		uint8_t ipad[blockSize]{};
+		uint8_t opad[blockSize]{};
+		for (size_t i = 0; i < blockSize; ++i)
+		{
+			ipad[i] = static_cast<uint8_t>(keyPadded[i]) ^ 0x36;
+			opad[i] = static_cast<uint8_t>(keyPadded[i]) ^ 0x5c;
+		}
+
+		std::string inner(ipad, ipad + blockSize);
+		inner += data;
+		uint8_t innerHash[32]{};
+		calc_sha_256(innerHash, inner.data(), inner.size());
+
+		std::string outer(opad, opad + blockSize);
+		outer.append(reinterpret_cast<char*>(innerHash), 32);
+		uint8_t mac[32]{};
+		calc_sha_256(mac, outer.data(), outer.size());
+		return std::string(reinterpret_cast<char*>(mac), 32);
+	}
+
+	// SHGetFolderPath(): the shell-folder query of getSpecialFolderLocation,
+	// answered from the XDG base directories (the POSIX equivalents of the
+	// Windows shell folders: APPDATA is the per-user configuration root,
+	// PROGRAM_FILES is the system software root). The plan's real XDG
+	// settings layer under platform/ is not built yet; the folder kinds this
+	// module passes are answered for real from the environment, and the
+	// kinds nobody asks for are answered E_FAIL (SHGetFolderPath's failure
+	// value) rather than invented. Drop in favour of the real settings
+	// layer when it lands.
+	[[maybe_unused]] static std::wstring getHomeDir()
+	{
+		const char* home = ::getenv("HOME");
+		return home ? string2wstring(home, CP_UTF8) : std::wstring();
+	}
+
+	[[maybe_unused]] static HRESULT SHGetFolderPath(HWND hwnd, int folderKind, HINSTANCE hToken, DWORD dwFlags, wchar_t* pszPath)
+	{
+		(void)hwnd;
+		(void)hToken;
+		(void)dwFlags;
+		if (!pszPath)
+			return E_FAIL;
+		const char* env = nullptr;
+		std::wstring fallback;
+		switch (folderKind)
+		{
+			case CSIDL_APPDATA:
+				env = ::getenv("XDG_CONFIG_HOME");
+				if (!env || !env[0])
+				{
+					const std::wstring home = getHomeDir();
+					if (home.empty())
+						return E_FAIL;
+					fallback = home + L"/.config";
+				}
+				break;
+			case CSIDL_LOCAL_APPDATA:
+				env = ::getenv("XDG_DATA_HOME");
+				if (!env || !env[0])
+				{
+					const std::wstring home = getHomeDir();
+					if (home.empty())
+						return E_FAIL;
+					fallback = home + L"/.local/share";
+				}
+				break;
+			case CSIDL_PROGRAM_FILES:
+				return E_FAIL; // POSIX has no system software root
+			case CSIDL_PERSONAL:
+			{
+				const std::wstring home = getHomeDir();
+				if (home.empty())
+					return E_FAIL;
+				std::wcsncpy(pszPath, home.c_str(), home.size() + 1);
+				return S_OK;
+			}
+			default:
+				return E_FAIL; // kind not requested by this module
+		}
+		const std::wstring answer = (env && env[0]) ? string2wstring(env, CP_UTF8) : fallback;
+		if (answer.size() + 1 > MAX_PATH)
+			return E_FAIL;
+		std::wcsncpy(pszPath, answer.c_str(), answer.size() + 1);
+		return S_OK;
+	}
+
+	// GetFileAttributesEx / GetFileAttributesExW: the attribute query is
+	// stat() in disguise; Common.cpp's getFileAttributesExWithTimeout already
+	// implements it portably, and this wrapper answers the Win32 BOOL
+	// contract (the timeout behavior is the timeout-free default of that
+	// helper; the info level is GetFileExInfoStandard, the only one the call
+	// sites pass).
+	[[maybe_unused]] static BOOL GetFileAttributesExW(const wchar_t* filePath, int iInfoLevelId, void* lpFileInformation)
+	{
+		(void)iInfoLevelId;
+		return getFileAttributesExWithTimeout(filePath, static_cast<WIN32_FILE_ATTRIBUTE_DATA*>(lpFileInformation));
+	}
+
+	[[maybe_unused]] static BOOL GetFileAttributesEx(const wchar_t* filePath, int iInfoLevelId, void* lpFileInformation)
+	{
+		return GetFileAttributesExW(filePath, iInfoLevelId, lpFileInformation);
+	}
+
+	// EnumFontFamiliesEx(): the installed-font enumeration. fontconfig
+	// carries the list on Linux (the same source of truth the GTK text
+	// stack uses); every family name is fed to the caller's callback, which
+	// dedups and appends exactly as the Windows body does. A fontconfig
+	// failure answers 0 ("nothing enumerated") and the caller keeps the two
+	// entries that are unconditional.
+	[[maybe_unused]] static int EnumFontFamiliesEx(HDC hdc, const LOGFONT* lpLogfont, int (CALLBACK* lpProc)(const LOGFONT*, const TEXTMETRIC*, DWORD, LPARAM), LPARAM lParam, DWORD dwFlags)
+	{
+		(void)hdc;        // there is no GDI device context on Linux
+		(void)lpLogfont;  // DEFAULT_CHARSET/"" is the only query this module makes
+		(void)dwFlags;
+		if (!lpProc)
+			return 0;
+		if (::FcInit() == FcFalse)
+			return 0;
+		FcPattern* pat = ::FcPatternCreate();
+		FcObjectSet* os = ::FcObjectSetBuild(FC_FAMILY, static_cast<char*>(nullptr));
+		FcFontSet* fs = ::FcFontList(nullptr, pat, os);
+		int enumerated = 0;
+		if (fs)
+		{
+			for (int i = 0; i < fs->nfont; ++i)
+			{
+				FcChar8* family = nullptr;
+				if (::FcPatternGetString(fs->fonts[i], FC_FAMILY, 0, &family) != FcResultMatch || !family)
+					continue;
+				ENUMLOGFONTEX elfe{};
+				const std::wstring familyW = string2wstring(reinterpret_cast<const char*>(family), CP_UTF8);
+				const size_t faceLen = std::min(familyW.size(), sizeof(elfe.elfLogFont.lfFaceName) / sizeof(elfe.elfLogFont.lfFaceName[0]) - 1);
+				std::wcsncpy(elfe.elfLogFont.lfFaceName, familyW.c_str(), faceLen);
+				elfe.elfLogFont.lfFaceName[faceLen] = L'\0';
+				lpProc(&elfe.elfLogFont, nullptr, 0, lParam);
+				++enumerated;
+			}
+			::FcFontSetDestroy(fs);
+		}
+		if (os)
+			::FcObjectSetDestroy(os);
+		if (pat)
+			::FcPatternDestroy(pat);
+		return enumerated;
+	}
+
+	// FindWindow(): looks a top-level window up by class name. No Win32
+	// window exists on Linux (the window layer is a later unit), so the
+	// lookup never matches -- which is exactly the nullptr answer Windows
+	// gives when no window of the requested class is found. The callers
+	// already handle the null answer (they fall back to the saved config
+	// data).
+	[[maybe_unused]] static HWND FindWindow(const wchar_t* lpClassName, const wchar_t* lpWindowName)
+	{
+		(void)lpClassName;
+		(void)lpWindowName;
+		return nullptr;
+	}
+
+	// GetModuleHandle(nullptr): Windows answers the executable's module
+	// handle. There are no loaded-module handles on Linux (no module table
+	// exists), and the only use here is an opaque field of the not-yet-ported
+	// dialog layer, so the failure answer nullptr is the faithful one.
+	[[maybe_unused]] static HMODULE GetModuleHandle(const wchar_t* lpModuleName)
+	{
+		(void)lpModuleName;
+		return nullptr;
+	}
+
+	// The menu-walk helpers of getCmdIdFromMenuEntryItemName /
+	// getPluginCmdIdFromMenuEntryItemName. On Linux no native menu exists
+	// (menus are generated for the GUI layer from the same item data), so a
+	// menu handle is never valid here; each helper answers the failure value
+	// its Windows documentation gives for an invalid handle:
+	//   GetMenuItemCount -> -1 ("the menu does not exist")
+	//   GetSubMenu       -> NULL
+	//   GetMenuItemID    -> -1 ("the item does not exist")
+	// A -1 item count makes both walk loops empty, so the lookups answer
+	// their own "not found" (-1) exactly as Windows does with no menu.
+	[[maybe_unused]] static int GetMenuItemCount(HMENU hMenu)
+	{
+		return hMenu ? 0 : -1;
+	}
+
+	// DynamicMenu's native-menu builders. _menuItems is the source of truth
+	// for the menu content on Linux too (the GUI menu layer is generated
+	// from it later); what does not exist here is the native menu object
+	// itself, so CreateMenu answers NULL and the insertion/removal calls
+	// report success of the operation they are able to perform: recording
+	// the item (done by the caller before these calls) and the absence of
+	// anything to refuse. A nullptr parent handle is handled by the callers'
+	// own hParentFolder checks, so the walk logic is unaffected.
+	[[maybe_unused]] static HMENU CreateMenu()
+	{
+		return nullptr;
+	}
+
+	[[maybe_unused]] static BOOL DeleteMenu(HMENU hMenu, UINT uPosition, UINT uFlags)
+	{
+		(void)hMenu;
+		(void)uPosition;
+		(void)uFlags;
+		return TRUE;
+	}
+
+	[[maybe_unused]] static BOOL InsertMenu(HMENU hMenu, UINT uPosition, UINT uFlags, UINT_PTR uIDNewItem, const wchar_t* lpNewItem)
+	{
+		(void)hMenu;
+		(void)uPosition;
+		(void)uFlags;
+		(void)uIDNewItem;
+		(void)lpNewItem;
+		return TRUE;
+	}
+
+	// The 5-argument form the final two insertions of DynamicMenu::createMenu
+	// use (a null or int item id over a nullptr/const-wchar_t label).
+	[[maybe_unused]] static BOOL InsertMenu(HMENU hMenu, UINT uPosition, UINT uFlags, int uIDNewItem, const wchar_t* lpNewItem)
+	{
+		return InsertMenu(hMenu, uPosition, uFlags, static_cast<UINT_PTR>(uIDNewItem), lpNewItem);
+	}
+
+	[[maybe_unused]] static BOOL InsertMenu(HMENU hMenu, UINT uPosition, UINT uFlags, UINT_PTR uIDNewItem, std::nullptr_t)
+	{
+		return InsertMenu(hMenu, uPosition, uFlags, uIDNewItem, static_cast<const wchar_t*>(nullptr));
+	}
+
+	// ... and its (int, nullptr_t) spelling, so a literal 0 item id is not
+	// ambiguous between the int and UINT_PTR overloads.
+	[[maybe_unused]] static BOOL InsertMenu(HMENU hMenu, UINT uPosition, UINT uFlags, int uIDNewItem, std::nullptr_t)
+	{
+		return InsertMenu(hMenu, uPosition, uFlags, static_cast<UINT_PTR>(uIDNewItem), static_cast<const wchar_t*>(nullptr));
+	}
+
+	[[maybe_unused]] static HMENU GetSubMenu(HMENU hMenu, int nPos)
+	{
+		(void)hMenu;
+		(void)nPos;
+		return nullptr;
+	}
+
+	[[maybe_unused]] static UINT GetMenuItemID(HMENU hMenu, int nPos)
+	{
+		(void)hMenu;
+		(void)nPos;
+		return static_cast<UINT>(-1);
+	}
+
+	[[maybe_unused]] static int GetMenuString(HMENU hMenu, UINT uIDItem, wchar_t* lpString, int cchMax, UINT uFlag)
+	{
+		(void)hMenu;
+		(void)uIDItem;
+		(void)uFlag;
+		if (lpString && cchMax > 0)
+			lpString[0] = L'\0';
+		return 0; // Windows' failure answer ("the menu item does not exist")
+	}
+
+	// The window/monitor queries of feedDockingManager and the transparency
+	// setters. On Linux no Win32 window exists to query, so each answers the
+	// failure value Windows documents for an invalid handle; the callers
+	// already handle these null/FALSE answers (they fall back to the saved
+	// config data or skip the operation). The transparency set/remove are
+	// layered-window attributes of a real window; with no window the
+	// operation is a documented skip, not a fake success: setTransparent
+	// removes the operation's only observable effect by not establishing
+	// layered state in the first place, and removeTransparent has nothing to
+	// remove.
+	[[maybe_unused]] static BOOL GetClientRect(HWND hWnd, RECT* lpRect)
+	{
+		(void)hWnd;
+		(void)lpRect;
+		return FALSE;
+	}
+
+	[[maybe_unused]] static HMONITOR MonitorFromWindow(HWND hwnd, DWORD dwFlags)
+	{
+		(void)hwnd;
+		(void)dwFlags;
+		return nullptr;
+	}
+
+	[[maybe_unused]] static BOOL GetMonitorInfo(HMONITOR hMonitor, MONITORINFO* lpmi)
+	{
+		(void)hMonitor;
+		(void)lpmi;
+		return FALSE;
+	}
+
+	[[maybe_unused]] static LONG_PTR GetWindowLongPtr(HWND hWnd, int nIndex)
+	{
+		(void)hWnd;
+		(void)nIndex;
+		return 0;
+	}
+
+	[[maybe_unused]] static LONG_PTR SetWindowLongPtr(HWND hWnd, int nIndex, LONG_PTR dwNewLong)
+	{
+		(void)hWnd;
+		(void)nIndex;
+		(void)dwNewLong;
+		return 0;
+	}
+
+	[[maybe_unused]] static BOOL SetLayeredWindowAttributes(HWND hWnd, COLORREF crKey, BYTE bAlpha, DWORD dwFlags)
+	{
+		(void)hWnd;
+		(void)crKey;
+		(void)bAlpha;
+		(void)dwFlags;
+		return FALSE;
+	}
+#endif // _WIN32
 
 static constexpr const wchar_t localConfFile[] = L"doLocalConf.xml";
 static constexpr const wchar_t notepadStyleFile[] = L"asNotepad.xml";
@@ -1042,6 +2519,7 @@ bool DynamicMenu::createMenu() const
 
 winVer NppParameters::getWindowsVersion()
 {
+#ifdef _WIN32
 	OSVERSIONINFOEX osvi;
 	SYSTEM_INFO si;
 	PGNSI pGNSI;
@@ -1148,6 +2626,15 @@ winVer NppParameters::getWindowsVersion()
    }
 
    return WV_UNKNOWN;
+#else
+	// Linux port: the Windows-version notion does not exist on POSIX;
+	// WV_UNKNOWN is the value the Windows body itself answers when the OS
+	// version cannot be determined (its documented failure path), and
+	// getWinVersionStr()/getWinVerBitStr() render it as "Windows unknown
+	// version" / "Unknown-bit". Drop in favour of a real platform report
+	// when the platform settings layer lands.
+	return WV_UNKNOWN;
+#endif
 }
 
 
@@ -2134,12 +3621,21 @@ void NppParameters::setFontList(HWND hWnd)
 	lf.lfCharSet = DEFAULT_CHARSET;
 	lf.lfFaceName[0]='\0';
 	lf.lfPitchAndFamily = 0;
+#ifdef _WIN32
 	HDC hDC = ::GetDC(hWnd);
 	if (hDC)
 	{
 		::EnumFontFamiliesEx(hDC, &lf, EnumFontFamExProc, reinterpret_cast<LPARAM>(&_fontlist), 0);
 		::ReleaseDC(hWnd, hDC);
 	}
+#else
+	// Linux port: there is no GDI device context; the enumeration is done
+	// directly (fontconfig carries the installed-font list the DC was the
+	// key for on Windows; GetDC/ReleaseDC answered nothing the enumeration
+	// itself needed, and hWnd is likewise unused here).
+	(void)hWnd;
+	::EnumFontFamiliesEx(nullptr, &lf, EnumFontFamExProc, reinterpret_cast<LPARAM>(&_fontlist), 0);
+#endif
 	_fontlist.push_back(DEFAULT_DLG_FONT);
 }
 
@@ -5353,14 +6849,30 @@ int NppParameters::addStyleDefaultColors(
 			if (!fgColor.empty())
 			{
 				char strColor[bufSize] = { '\0' };
+				#ifdef _WIN32
 				std::snprintf(strColor, bufSize, "%.6lX", RGBHEX(pStyleFrom->_fgColor));
+				#else
+					// Linux port: the seam typedefs DWORD as unsigned int (Windows
+					// spells it unsigned long), so the format is the %X spelling of
+					// the same %.6lX answer. Drop in favour of the single Windows
+					// line when the seam's DWORD matches.
+					std::snprintf(strColor, bufSize, "%.6X", static_cast<unsigned>(RGBHEX(pStyleFrom->_fgColor)));
+				#endif
 				NppXml::setAttribute(newStyle, "fgColor", strColor);
 			}
 
 			if (!bgColor.empty())
 			{
 				char strColor[bufSize] = { '\0' };
+				#ifdef _WIN32
 				std::snprintf(strColor, bufSize, "%.6lX", RGBHEX(pStyleFrom->_bgColor));
+				#else
+					// Linux port: the seam typedefs DWORD as unsigned int (Windows
+					// spells it unsigned long), so the format is the %X spelling of
+					// the same %.6lX answer. Drop in favour of the single Windows
+					// line when the seam's DWORD matches.
+					std::snprintf(strColor, bufSize, "%.6X", static_cast<unsigned>(RGBHEX(pStyleFrom->_bgColor)));
+				#endif
 				NppXml::setAttribute(newStyle, "bgColor", strColor);
 			}
 
@@ -7368,7 +8880,17 @@ void NppParameters::feedScintillaParam(const NppXml::Element& element)
 // </GUIConfig>
 void NppParameters::feedDockingManager(const NppXml::Element& element)
 {
+#ifdef _WIN32
 	SIZE maxMonitorSize{ ::GetSystemMetrics(SM_CXSCREEN), ::GetSystemMetrics(SM_CYSCREEN) }; // use primary monitor as the default
+#else
+	// Linux port: display geometry has no portable facility linked (the
+	// X11/GTK window layer is a later unit). The sentinel 0 means "no bound
+	// is known": the clamp below keeps the config.xml / default panel sizes
+	// instead of inventing a screen size, and the re-clamp against the real
+	// monitor becomes the GUI layer's job when it lands. Drop in favour of a
+	// real display query when the GUI layer lands.
+	SIZE maxMonitorSize{ 0, 0 };
+#endif
 	SIZE nppSize = maxMonitorSize;
 	HWND hwndNpp = ::FindWindow(Notepad_plus_Window::getClassName(), NULL);
 	if (hwndNpp)
@@ -8999,7 +10521,23 @@ void NppParameters::writeStyle2Element(const Style& style2Write, Style& style2Sy
 	{
 		const DWORD rgbVal = RGBHEX(style2Write._fgColor);
 		char fgStr[bufSize]{};
+		#ifdef _WIN32
+		#ifdef _WIN32
 		std::snprintf(fgStr, bufSize, "%.6lX", rgbVal);
+		#else
+			// Linux port: the seam typedefs DWORD as unsigned int (Windows
+			// spells it unsigned long), so the format is the %X spelling of
+			// the same %.6lX answer. Drop in favour of the single Windows
+			// line when the seam's DWORD matches.
+			std::snprintf(fgStr, bufSize, "%.6X", static_cast<unsigned>(rgbVal));
+		#endif
+		#else
+			// Linux port: the seam typedefs DWORD as unsigned int (Windows
+			// spells it unsigned long), so the format is the %X spelling of
+			// the same %.6lX answer. Drop in favour of the single Windows
+			// line when the seam's DWORD matches.
+			std::snprintf(fgStr, bufSize, "%.6X", static_cast<unsigned>(rgbVal));
+		#endif
 		NppXml::setAttribute(element, "fgColor", fgStr);
 	}
 
@@ -9007,7 +10545,23 @@ void NppParameters::writeStyle2Element(const Style& style2Write, Style& style2Sy
 	{
 		const DWORD rgbVal = RGBHEX(style2Write._bgColor);
 		char bgStr[bufSize]{};
+		#ifdef _WIN32
+		#ifdef _WIN32
 		std::snprintf(bgStr, bufSize, "%.6lX", rgbVal);
+		#else
+			// Linux port: the seam typedefs DWORD as unsigned int (Windows
+			// spells it unsigned long), so the format is the %X spelling of
+			// the same %.6lX answer. Drop in favour of the single Windows
+			// line when the seam's DWORD matches.
+			std::snprintf(bgStr, bufSize, "%.6X", static_cast<unsigned>(rgbVal));
+		#endif
+		#else
+			// Linux port: the seam typedefs DWORD as unsigned int (Windows
+			// spells it unsigned long), so the format is the %X spelling of
+			// the same %.6lX answer. Drop in favour of the single Windows
+			// line when the seam's DWORD matches.
+			std::snprintf(bgStr, bufSize, "%.6X", static_cast<unsigned>(rgbVal));
+		#endif
 		NppXml::setAttribute(element, "bgColor", bgStr);
 	}
 
@@ -9105,7 +10659,23 @@ void NppParameters::insertUserLang2Tree(NppXml::Element& node, const UserLangCon
 		{
 			const DWORD rgbVal = RGBHEX(style2Write._fgColor);
 			char fgStr[bufSize]{};
+			#ifdef _WIN32
+			#ifdef _WIN32
 			std::snprintf(fgStr, bufSize, "%.6lX", rgbVal);
+			#else
+				// Linux port: the seam typedefs DWORD as unsigned int (Windows
+				// spells it unsigned long), so the format is the %X spelling of
+				// the same %.6lX answer. Drop in favour of the single Windows
+				// line when the seam's DWORD matches.
+				std::snprintf(fgStr, bufSize, "%.6X", static_cast<unsigned>(rgbVal));
+			#endif
+			#else
+				// Linux port: the seam typedefs DWORD as unsigned int (Windows
+				// spells it unsigned long), so the format is the %X spelling of
+				// the same %.6lX answer. Drop in favour of the single Windows
+				// line when the seam's DWORD matches.
+				std::snprintf(fgStr, bufSize, "%.6X", static_cast<unsigned>(rgbVal));
+			#endif
 			NppXml::setAttribute(styleElement, "fgColor", fgStr);
 		}
 
@@ -9113,7 +10683,23 @@ void NppParameters::insertUserLang2Tree(NppXml::Element& node, const UserLangCon
 		{
 			const DWORD rgbVal = RGBHEX(style2Write._bgColor);
 			char bgStr[bufSize]{};
+			#ifdef _WIN32
+			#ifdef _WIN32
 			std::snprintf(bgStr, bufSize, "%.6lX", rgbVal);
+			#else
+				// Linux port: the seam typedefs DWORD as unsigned int (Windows
+				// spells it unsigned long), so the format is the %X spelling of
+				// the same %.6lX answer. Drop in favour of the single Windows
+				// line when the seam's DWORD matches.
+				std::snprintf(bgStr, bufSize, "%.6X", static_cast<unsigned>(rgbVal));
+			#endif
+			#else
+				// Linux port: the seam typedefs DWORD as unsigned int (Windows
+				// spells it unsigned long), so the format is the %X spelling of
+				// the same %.6lX answer. Drop in favour of the single Windows
+				// line when the seam's DWORD matches.
+				std::snprintf(bgStr, bufSize, "%.6X", static_cast<unsigned>(rgbVal));
+			#endif
 			NppXml::setAttribute(styleElement, "bgColor", bgStr);
 		}
 
@@ -9183,6 +10769,7 @@ void NppParameters::addScintillaModifiedIndex(int index)
 #ifndef	_WIN64
 void NppParameters::safeWow64EnableWow64FsRedirection(BOOL Wow64FsEnableRedirection)
 {
+#ifdef _WIN32
 	HMODULE kernel = GetModuleHandle(L"kernel32");
 	if (kernel)
 	{
@@ -9205,6 +10792,13 @@ void NppParameters::safeWow64EnableWow64FsRedirection(BOOL Wow64FsEnableRedirect
 			}
 		}
 	}
+#else
+	// Linux port: there is no WOW64 file-system redirection layer (and no
+	// 32-bit-on-64-bit path translation to toggle), so the operation this
+	// function performs does not exist here and the no-op is the faithful
+	// answer: the Windows function returns void and reports no failure.
+	(void)Wow64FsEnableRedirection;
+#endif
 }
 #endif
 

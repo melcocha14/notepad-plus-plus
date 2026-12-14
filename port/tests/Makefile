@@ -333,3 +333,88 @@ clean: t_nppio_clean
 .PHONY: t_nppio_clean
 t_nppio_clean:
 	rm -f $(NPPIO_TARGET) $(NPPIO_TARGET)_asan
+
+# ---------------------------------------------------------------------------
+# t_parameters — standalone harness for the portable helpers of
+# PowerEditor/src/Parameters.{h,cpp} (the last module of the P1 exit set).
+# Appended below the original rules; the original targets above are extended
+# by extra prerequisites, not rewritten.
+#
+# The harness includes the REAL Parameters.cpp (not a copy), so its flags must
+# match the measurement: -std=c++20 and -I platform/compat so that the
+# #include <windows.h> inside Parameters.cpp resolves to the seam.
+# ---------------------------------------------------------------------------
+PARAMETERS_TARGET := t_parameters
+# Parameters.cpp calls Common.cpp's portable file/string helpers
+# (pathRemoveFileSpec, doesFileExist, string2wstring, purgeMenuItemString,
+# getFileContent, ...) and the sha-256 implementation its Linux HMAC uses,
+# so the real Common.cpp is linked too (plus the npp_unicode primitives it
+# needs), exactly like the t_nppio target above.
+PARAMETERS_SOURCES := t_parameters.cpp \
+	$(SRC_DIR)/MISC/Common/Common.cpp \
+	$(SRC_DIR)/MISC/sha2/sha-256.cpp \
+	$(PLATFORM_DIR)/npp_unicode.cpp
+# Parameters.cpp itself is #included by t_parameters.cpp (like t_nppio.cpp
+# does for NppIO.cpp), so it is a header dependency, not a source of its own:
+# compiling it twice would give every NppParameters::... member two
+# definitions.
+PARAMETERS_HEADERS := $(SRC_DIR)/Parameters.cpp $(SRC_DIR)/Parameters.h
+
+# Include paths: the props-derived set the measurement uses (Parameters.cpp's
+# Linux block pulls headers from MISC/, ScintillaComponent/ and the seam;
+# lexilla/include and scintilla/include for the Scintilla headers the chain
+# includes). -O0: the harness links the real Parameters.cpp together with
+# link doubles for its not-yet-ported class dependencies (see the
+# t_parameters.cpp header comment); at -O2 GCC's interprocedural analysis
+# sees through the doubles and rejects unreachable code paths the doubles
+# never serve.
+PARAMETERS_CXXFLAGS := -std=c++20 -O0 -Wall -Wextra -Werror \
+	-I$(SRC_DIR)/platform/compat -I$(PLATFORM_DIR) -I$(SRC_DIR)/MISC/sha2 \
+	-I$(SRC_DIR) \
+	-I$(SRC_DIR)/MISC \
+	-I$(SRC_DIR)/MISC/Common \
+	-I$(SRC_DIR)/MISC/Exception \
+	-I$(SRC_DIR)/MISC/PluginsManager \
+	-I$(SRC_DIR)/MISC/Process \
+	-I$(SRC_DIR)/MISC/RegExt \
+	-I$(SRC_DIR)/MISC/hmac \
+	-I$(SRC_DIR)/MISC/md5 \
+	-I$(SRC_DIR)/MISC/sha1 \
+	-I$(SRC_DIR)/MISC/sha512 \
+	-I$(SRC_DIR)/ScintillaComponent \
+	-I$(SRC_DIR)/WinControls \
+	-I$(SRC_DIR)/WinControls/Preference \
+	-I$(SRC_DIR)/WinControls/TrayIcon \
+	-I$(SRC_DIR)/WinControls/OpenSaveFileDialog \
+	-I$(SRC_DIR)/uchardet \
+	-I$(SRC_DIR)/json \
+	-I$(SRC_DIR)/pugixml \
+	-I../../lexilla/include \
+	-I../../scintilla/include
+
+# fontconfig carries the installed-font list of EnumFontFamiliesEx (the
+# real portable implementation of setFontList; a standard desktop library).
+PARAMETERS_LDLIBS := -lfontconfig
+
+$(PARAMETERS_TARGET): $(PARAMETERS_SOURCES) $(PARAMETERS_HEADERS)
+	$(CXX) $(PARAMETERS_CXXFLAGS) $(PARAMETERS_SOURCES) $(PARAMETERS_LDLIBS) -o $@
+
+.PHONY: t_parameters_run t_parameters_sanitize_run
+
+t_parameters_run: $(PARAMETERS_TARGET)
+	./$(PARAMETERS_TARGET)
+
+$(PARAMETERS_TARGET)_asan: $(PARAMETERS_SOURCES) $(PARAMETERS_HEADERS)
+	$(CXX) $(PARAMETERS_CXXFLAGS) -g -fsanitize=address,undefined -fno-omit-frame-pointer $(PARAMETERS_SOURCES) $(PARAMETERS_LDLIBS) -o $@
+
+t_parameters_sanitize_run: $(PARAMETERS_TARGET)_asan
+	./$(PARAMETERS_TARGET)_asan
+
+all: $(PARAMETERS_TARGET)
+test: t_parameters_run
+sanitize: t_parameters_sanitize_run
+clean: t_parameters_clean
+
+.PHONY: t_parameters_clean
+t_parameters_clean:
+	rm -f $(PARAMETERS_TARGET) $(PARAMETERS_TARGET)_asan

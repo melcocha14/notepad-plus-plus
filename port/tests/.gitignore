@@ -14,3 +14,5 @@
 /t_buffer_asan
 /t_nppio
 /t_nppio_asan
+/t_parameters
+/t_parameters_asan
