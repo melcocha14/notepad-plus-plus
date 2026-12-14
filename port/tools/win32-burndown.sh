@@ -9,7 +9,9 @@
 # deliberately loud:
 #
 #   * every translation unit of PowerEditor/src is compiled with
-#     "g++ -fsyntax-only -std=c++17 -fmax-errors=400";
+#     "g++ -fsyntax-only -std=c++20 -fmax-errors=400"; the standard matches the
+#     product build (notepadPlus.Cpp.props: <LanguageStandard>stdcpp20), because
+#     measuring at an older standard reports failures the product does not have;
 #   * the include path carries PowerEditor/src/platform/compat, so that every
 #     "#include <windows.h>" in the tree resolves to the compatibility seam
 #     (PowerEditor/src/platform/npp_compat.h);
@@ -62,7 +64,7 @@ if [ -f "$VCPROJ" ]; then
 fi
 
 CXX="${CXX:-g++}"
-STD="-std=c++17"
+STD="-std=c++20"
 MAX_ERRORS="-fmax-errors=400"
 TMP_BASE="${TMPDIR:-/tmp}"
 
@@ -328,7 +330,7 @@ echo
 echo "FAILURES THAT ARE NOT Win32 COUPLING (reported separately, not folded"
 echo "into the coupling numbers above)"
 echo "  files that stopped in the preprocessor (fatal error:) : $fatal_files"
-echo "  files that need a newer C++ standard than -std=c++17   : $cxx_standard_files"
+echo "  files that need a newer C++ standard than -std=c++20   : $cxx_standard_files"
 echo "  files that failed for other reasons                   : $other_files"
 echo "  files that failed without any compiler diagnostic      : $no_diag_files"
 echo "  files that hit the -fmax-errors=400 cap (under-reported): $capped_files"
