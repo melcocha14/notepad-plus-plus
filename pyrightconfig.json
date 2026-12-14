@@ -1,0 +1,4 @@
+{
+  "extraPaths": ["lexilla/scripts"],
+  "reportMissingImports": "warning"
+}

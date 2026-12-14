@@ -224,27 +224,36 @@ re-editing 885 call sites plus every plugin-facing signature. Cost now: hours. C
 **Exit:** `NppIO`, `Buffer`, `Parameters`, `Utf8_16`, `EncodingMapper`, `localization` compile and pass
 file-level round-trips without any Win32 header. Burn-down metric = compile errors per module.
 
-**Measured baseline (first burn-down, `port/tools/win32-burndown.sh`, 124 TUs):**
+**Measured baseline (`port/tools/win32-burndown.sh`, 124 TUs, `-std=c++20`):**
 
 | Module | Files | With ≥1 marker | `npp-port:` markers |
 | --- | --- | --- | --- |
-| `WinControls` | 53 | 51 | **1,389** (59% of all) |
-| `ScintillaComponent` | 13 | 12 | 381 |
-| root files (`Notepad_plus`, `NppCommands`, `winmain`…) | 15 | 9 | 298 |
-| `MISC` | 14 | 11 | 275 |
+| `WinControls` | 53 | 51 | **1,408** (60% of all) |
+| `ScintillaComponent` | 13 | 12 | 383 |
+| `MISC` | 14 | 11 | 274 |
+| root files (`Notepad_plus`, `NppCommands`, `winmain`…) | 15 | 7 | 259 |
 | `DarkMode` | 1 | 1 | 12 |
 | `uchardet` (26), `pugixml`, `platform` (new) | 28 | 0 | **0** |
-| **Total** | **124** | **84** | **2,355** |
+| **Total** | **124** | **82** | **2,336** |
+
+32 of the 124 TUs compile with no diagnostic at all, and the four modules adopted so far measure
+**0 errors / 0 markers**: `Utf8_16.cpp`, `EncodingMapper.cpp`, `localization.cpp` (`Common.cpp` is at
+378/89, down from 398/90, and is the next target).
+
+Earlier runs of this table were measured at `-std=c++17` while the product builds at `stdcpp20`, which
+counted product-legal C++20 as failures; the tool now uses the product standard and the "files that need a
+newer standard" class reads 0. The first run at the wrong standard reported 2,355 markers / 17,411 errors /
+29 clean; treat any older figure quoted elsewhere as superseded.
 
 Read that table with its three caveats:
 
 0. **The unit is names, not calls.** Measured while recabling `Common.cpp`: a `npp-port:` marker is emitted once per
    distinct API **name per translation unit**, not per call site. Removing four call sites of two names that are
-   still used elsewhere in the same file does not change the count. So 2,355 means "API names coupled per TU,"
+   still used elsewhere in the same file does not change the count. So 2,336 means "API names coupled per TU,"
    not "Win32 call sites." The grep-based figures in §1 (885 `SendMessage`, 419 GDI sites) count call sites and
    are not comparable with this column.
 
-1. **2,355 is a lower bound.** Nine files — `Notepad_plus.cpp`, `NppBigSwitch.cpp`, `NppCommands.cpp`,
+1. **2,336 is a lower bound.** Nine files — `Notepad_plus.cpp`, `NppBigSwitch.cpp`, `NppCommands.cpp`,
    `Parameters.cpp`, `FindReplaceDlg.cpp`, `preferenceDlg.cpp`, `NppDarkMode.cpp` and two more — hit the
    `-fmax-errors=400` cap from their **headers alone**, so the compiler never parses their bodies and
    reports 0 markers for the most coupled files in the tree.
