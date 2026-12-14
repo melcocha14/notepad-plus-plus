@@ -236,7 +236,13 @@ file-level round-trips without any Win32 header. Burn-down metric = compile erro
 | `uchardet` (26), `pugixml`, `platform` (new) | 28 | 0 | **0** |
 | **Total** | **124** | **84** | **2,355** |
 
-Read that table with its two caveats, both emitted by the tool itself:
+Read that table with its three caveats:
+
+0. **The unit is names, not calls.** Measured while recabling `Common.cpp`: a `npp-port:` marker is emitted once per
+   distinct API **name per translation unit**, not per call site. Removing four call sites of two names that are
+   still used elsewhere in the same file does not change the count. So 2,355 means "API names coupled per TU,"
+   not "Win32 call sites." The grep-based figures in §1 (885 `SendMessage`, 419 GDI sites) count call sites and
+   are not comparable with this column.
 
 1. **2,355 is a lower bound.** Nine files — `Notepad_plus.cpp`, `NppBigSwitch.cpp`, `NppCommands.cpp`,
    `Parameters.cpp`, `FindReplaceDlg.cpp`, `preferenceDlg.cpp`, `NppDarkMode.cpp` and two more — hit the
