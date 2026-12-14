@@ -187,3 +187,69 @@ clean: t_common_clean
 .PHONY: t_common_clean
 t_common_clean:
 	rm -f $(COMMON_TARGET) $(COMMON_TARGET)_asan
+
+# ---------------------------------------------------------------------------
+# t_buffer — standalone harness for the portable helpers of
+# PowerEditor/src/ScintillaComponent/Buffer.{h,cpp} (the P1 seam adoption).
+# Appended below the original rules; the original targets above are extended
+# by extra prerequisites, not rewritten.
+#
+# The harness includes the REAL Buffer.cpp (not a copy), so its flags must
+# match the measurement: -std=c++20 and -I platform/compat so that the
+# #include <windows.h> inside Buffer.h resolves to the seam.
+# ---------------------------------------------------------------------------
+BUFFER_TARGET := t_buffer
+# Buffer.cpp calls Common.cpp's portable file helpers (doesFileExist,
+# getFileAttributesExWithTimeout, pathAppend, writeLog, ...), so the real
+# Common.cpp is linked too (plus the npp_unicode primitives and sha-256 it
+# needs), exactly like the t_common target above.
+BUFFER_SOURCES := t_buffer.cpp $(SRC_DIR)/MISC/Common/Common.cpp \
+	$(SRC_DIR)/MISC/sha2/sha-256.cpp \
+	$(SRC_DIR)/Utf8_16.cpp \
+	$(SRC_DIR)/EncodingMapper.cpp \
+	$(PLATFORM_DIR)/npp_unicode.cpp
+BUFFER_HEADERS := $(SRC_DIR)/ScintillaComponent/Buffer.h
+
+# Include paths: -I$(SRC_DIR)/platform/compat for the seam; the Scintilla and
+# uchardet headers Buffer.cpp includes; lexilla/include and scintilla/include
+# for the lexer API headers (the libraries themselves are not linked — the
+# harness provides link doubles, see the t_buffer.cpp header comment).
+# -O0: the harness links the real Buffer.cpp together with link doubles for
+# its not-yet-ported class dependencies (see the t_buffer.cpp header comment);
+# at -O2 GCC's interprocedural analysis sees through the doubles and rejects
+# unreachable code paths the doubles never serve. -Wall -Wextra -Werror stay.
+BUFFER_CXXFLAGS := -std=c++20 -O0 -Wall -Wextra -Werror \
+	-I$(SRC_DIR)/platform/compat -I$(PLATFORM_DIR) -I$(SRC_DIR)/MISC/sha2 \
+	-I$(SRC_DIR)/ScintillaComponent \
+	-I$(SRC_DIR) \
+	-I$(SRC_DIR)/MISC \
+	-I$(SRC_DIR)/MISC/Common \
+	-I$(SRC_DIR)/MISC/Exception \
+	-I$(SRC_DIR)/MISC/PluginsManager \
+	-I$(SRC_DIR)/MISC/Process \
+	-I$(SRC_DIR)/uchardet \
+	-I../../lexilla/include \
+	-I../../scintilla/include
+
+$(BUFFER_TARGET): $(BUFFER_SOURCES) $(BUFFER_HEADERS)
+	$(CXX) $(BUFFER_CXXFLAGS) $(BUFFER_SOURCES) -o $@
+
+.PHONY: t_buffer_run t_buffer_sanitize_run
+
+t_buffer_run: $(BUFFER_TARGET)
+	./$(BUFFER_TARGET)
+
+$(BUFFER_TARGET)_asan: $(BUFFER_SOURCES) $(BUFFER_HEADERS)
+	$(CXX) $(BUFFER_CXXFLAGS) -g -fsanitize=address,undefined -fno-omit-frame-pointer $(BUFFER_SOURCES) -o $@
+
+t_buffer_sanitize_run: $(BUFFER_TARGET)_asan
+	./$(BUFFER_TARGET)_asan
+
+all: $(BUFFER_TARGET)
+test: t_buffer_run
+sanitize: t_buffer_sanitize_run
+clean: t_buffer_clean
+
+.PHONY: t_buffer_clean
+t_buffer_clean:
+	rm -f $(BUFFER_TARGET) $(BUFFER_TARGET)_asan

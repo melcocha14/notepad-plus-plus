@@ -10,3 +10,5 @@
 /t_localization_asan
 /t_common
 /t_common_asan
+/t_buffer
+/t_buffer_asan

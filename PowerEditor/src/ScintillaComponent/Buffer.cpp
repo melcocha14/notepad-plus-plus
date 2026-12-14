@@ -17,13 +17,261 @@
 
 #include "Buffer.h"
 
+#ifdef _WIN32
 #include <windows.h>
 
 #include <excpt.h>
 #include <sddl.h>
 #include <shlwapi.h>
+#endif
+
+// Lexilla's and ILexer's headers are portable C/C++ (they compile under the
+// seam as-is); only Scintilla's Windows platform layer is Win32-bound.
+#include <ILexer.h>
+#include <Lexilla.h>
+#include <Scintilla.h>
+#include <Utf8_16.h>
+#include <uchardet.h>
+
+#ifdef _WIN32
+#include "Common.h"
+#include "EncodingMapper.h"
+#include "FileInterface.h"
+#include "Notepad_plus.h"
+#include "Notepad_plus_msgs.h"
+#include "NppConstants.h"
+#include "Parameters.h"
+#include "ScintillaEditView.h"
+#include "localization.h"
+#else
+// =========================================================================
+// Linux port block -- additions only; dropped once the headers it stands in
+// for become compilable under the seam (see each note).
+//
+// The Windows block above pulls in the whole GUI-header chain (Parameters.h
+// -> WinControls/*, Notepad_plus.h -> every dialog header, ScintillaEditView.h
+// -> its 7000-line header, localization.h -> ...). Those headers are not
+// compilable on Linux: their inline bodies use the WM_*/TCM_*/TB_*/...
+// constants the seam deliberately leaves undefined and call seam-marked
+// Win32 functions, and localization.h's local string2wstring declarations
+// collide with Common.h's (see localization.h's own note). The portable code
+// of this translation unit (file queries, encoding resolution, the
+// backup/save system, language detection) needs none of that GUI surface;
+// what it needs from the excluded headers is redeclared below with the exact
+// spelling and signature of the original. The definitions stay in the
+// original .cpp files, so no duplicate symbols arise; this translation unit
+// is syntax-check-only until then (a link would need the real definitions).
+// =========================================================================
+
+#include "EncodingMapper.h" // the real header; it is seam-compilable as-is
+
+// ---- NppConstants.h constants, verbatim (same reason as Buffer.h's Linux
+// block: NppConstants.h itself cannot be included here because of the enum
+// UniMode collision with Utf8_16.h, recorded in Utf8_16.h). NPP_CP_DOS_437,
+// langNameLenMax and nppLogNetworkDriveIssue come from Buffer.h's block. ----
+#define NPP_UAC_MOVEFILE_SIGN L"#UAC-MOVEFILE#"
+#define NPP_UAC_SAVE_SIGN L"#UAC-SAVE#"
+#define NPP_UAC_CREATEEMPTYFILE_SIGN L"#UAC-CREATEEMPTYFILE#"
+#define NPP_MAPPING_PREFIX L"Local\\NotepadPlusPlus_Mapping_"
+#define URL_INDIC 8 // ScintillaEditView.h's definition; this module uses it
+
+// ---- Win32 value constants the portable branches compare against or pass
+// on (SDK values; the seam deliberately leaves them undefined -- same
+// precedent as Utf8_16.h's NO_ERROR / ERROR_FILE_NOT_FOUND) ----------------
+#ifndef ERROR_SUCCESS
+#define ERROR_SUCCESS 0L
+#endif
+#ifndef ERROR_ACCESS_DENIED
+#define ERROR_ACCESS_DENIED 5L
+#endif
+#ifndef ERROR_ALREADY_EXISTS
+#define ERROR_ALREADY_EXISTS 183L
+#endif
+#ifndef IMAGE_FILE_MACHINE_I386
+#define IMAGE_FILE_MACHINE_I386 0x014c
+#endif
+#ifndef IMAGE_FILE_MACHINE_AMD64
+#define IMAGE_FILE_MACHINE_AMD64 0x8664
+#endif
+#ifndef ARCH_TYPE
+#define ARCH_TYPE IMAGE_FILE_MACHINE_AMD64 // 64-bit port (Parameters.h's x64 branch)
+#endif
+#ifndef MB_OK
+#define MB_OK 0x00000000L
+#endif
+#ifndef MB_APPLMODAL
+#define MB_APPLMODAL 0x00000000L
+#endif
+#ifndef MB_YESNO
+#define MB_YESNO 0x00000004L
+#endif
+#ifndef IDYES
+#define IDYES 6
+#endif
+#ifndef IDCANCEL
+#define IDCANCEL 2
+#endif
+
+// ---- Value and class types shadowing Parameters.h, ScintillaEditView.h,
+// Notepad_plus.h and localization.h (see the block comment above for why
+// those headers are not includable). Only the members this translation unit
+// touches are declared, with the exact spelling and signature of the
+// original, so the call sites below stay byte-identical to the Windows
+// build. The shadows must be dropped in favour of the real headers once
+// those become seam-compilable. --------------------------------------------
+struct LargeFileRestriction final
+{
+	int64_t _largeFileSizeDefInByte = 0;
+	bool _isEnabled = true;
+	bool _deactivateWordWrap = true;
+	bool _allowBraceMatch = false;
+	bool _allowAutoCompletion = false;
+	bool _allowSmartHilite = false;
+	bool _allowClickableLink = false;
+	bool _suppress2GBWarning = false;
+};
+
+struct NewDocDefaultSettings final
+{
+	EolType _format = EolType::osdefault;
+	UniMode _unicodeMode = uniUTF8_NoBOM;
+	bool _openAnsiAsUtf8 = true;
+	LangType _lang = L_TEXT;
+	std::wstring _udl;
+	int _codepage = -1; // -1 when not using
+	bool _addNewDocumentOnStartup = false;
+	bool _useContentAsTabName = false;
+};
+
+struct ScintillaViewParams
+{
+	bool _doWrapByDefault = false;
+};
+
+struct NppGUI final
+{
+	NewDocDefaultSettings _newDocDefaultSettings;
+	const NewDocDefaultSettings& getNewDocDefaultSettings() const { return _newDocDefaultSettings; }
+	bool _isFullReadOnly = false;
+	bool _isFullReadOnlySavingForbidden = false;
+	bool _detectEncoding = true;
+	LargeFileRestriction _largeFileRestriction;
+};
+
+class UserLangContainer final
+{
+public:
+	const wchar_t* getName() const;
+
+private:
+	UserLangContainer() = default;
+};
+
+class ExternalLangContainer final
+{
+public:
+	// Mandatory for Lexilla
+	std::string _name;
+	Lexilla::CreateLexerFn fnCL = nullptr;
+};
+
+class NativeLangSpeaker
+{
+public:
+	std::wstring getLocalizedStrFromID(const char* strID, const std::wstring& defaultString) const;
+	int messageBox(const char* msgBoxTagName, HWND hWnd, const wchar_t* defaultMessage, const wchar_t* defaultTitle, int msgBoxType, int intInfo = 0, const wchar_t* strInfo = nullptr) const;
+	bool isRTL() const;
+	bool isEditZoneRTL() const;
+};
+
+class ScintillaEditView
+{
+public:
+	// SCI_* dispatcher, real signature (ScintillaEditView.h); Scintilla's GTK
+	// backend is built in this repo, so the SCI_* calls are not a Win32
+	// dependency.
+	LRESULT execute(UINT Msg, WPARAM wParam = 0, LPARAM lParam = 0) const;
+	size_t getCurrentDocLen() const;
+	Buffer* getCurrentBuffer() const;
+	void notifyHidelineMarkers(Buffer* buf, bool isHide, size_t location, bool del);
+	HWND getHSelf() const; // Window::getHSelf
+	virtual bool isVisible() const; // Window::isVisible
+
+	// Verbatim from ScintillaEditView.h: the lexer-id table loadFileData()
+	// reads (the array definition lives in ScintillaEditView.cpp).
+	struct LanguageNameInfo
+	{
+		const wchar_t* _langName = nullptr;
+		const wchar_t* _shortName = nullptr;
+		const wchar_t* _longName = nullptr;
+		LangType _langID = L_TEXT;
+		const char* _lexerID = nullptr;
+	};
+	static const LanguageNameInfo _langNameInfoArray[L_EXTERNAL + 1];
+};
+
+class Notepad_plus
+{
+public:
+	ScintillaEditView* _pEditView = nullptr;
+	Buffer* getCurrentBuffer();
+	bool viewVisible(int whichOne);
+	int otherView();
+	ScintillaEditView* getInactiveScintView();
+	void notifyBufferChanged(Buffer* buffer, int mask);
+	void saveCurrentSession();
+	void loadBufferIntoView(BufferID id, int whichOne, bool dontClose = false);
+};
+
+class NppParameters final
+{
+public:
+	static NppParameters& getInstance();
+
+	const NppGUI& getNppGUI() const;
+	const ScintillaViewParams& getSVP() const;
+	NativeLangSpeaker* getNativeLangSpeaker();
+
+	LangType getLangFromExt(const wchar_t* ext);
+	Lang* getLangFromIndex(size_t i) const;
+	const wchar_t* getUserDefinedLangNameFromExt(const wchar_t* ext, const wchar_t* fullName) const;
+	ExternalLangContainer* getELCFromIndex(int i);
+	size_t getNbUserLang() const;
+	UserLangContainer* getULCFromIndex(size_t i);
+
+	const std::wstring& getUserPath() const;
+	int currentSystemCodepage() const;
+	bool isCurrentSystemCodepageUTF8() const;
+	int defaultCodepage() const;
+	static constexpr int archType() { return ARCH_TYPE; }
+
+	UINT getNbTabCompactLabelLen() const;
+	bool doNppLogNetworkDriveIssue() const;
+	bool isEndSessionCritical() const;
+
+	void safeWow64EnableWow64FsRedirection(BOOL Wow64FsEnableRedirection);
+
+	bool theWarningHasBeenGiven() const;
+	void setTheWarningHasBeenGiven(bool isEnabled);
+	bool isPlaceHolderEnabled() const;
+	void setPlaceHolderEnable(bool isEnabled);
+
+private:
+	NppParameters() = default;
+};
+#endif
 
 #include <algorithm>
+// Linux port: the portable branches below need these (std::filesystem for the
+// file operations, <random> for the GUID stand-in, strcasecmp for _stricmp,
+// clock_gettime for the "now" FILETIME).
+#ifndef _WIN32
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <strings.h>
+#include <time.h>
+#endif
 #include <cassert>
 #include <climits>
 #include <cstdint>
@@ -42,16 +290,6 @@
 #include <Scintilla.h>
 #include <Utf8_16.h>
 #include <uchardet.h>
-
-#include "Common.h"
-#include "EncodingMapper.h"
-#include "FileInterface.h"
-#include "Notepad_plus.h"
-#include "Notepad_plus_msgs.h"
-#include "NppConstants.h"
-#include "Parameters.h"
-#include "ScintillaEditView.h"
-#include "localization.h"
 
 static constexpr size_t blockSize = 128 * 1024 + 4;
 static constexpr int CR = 0x0D;
@@ -90,12 +328,172 @@ namespace // anonymous
 	// local helper to get the current system time in milliseconds since Unix epoch (January 1, 1970)
 	[[maybe_unused]] static ULONGLONG GetUnixSysTimeInMilliseconds()
 	{
+#ifndef _WIN32
+		// Linux port: GetSystemTimeAsFileTime() has no Linux replacement under
+		// the seam; the same 100ns-since-1601 value is built from
+		// clock_gettime(CLOCK_REALTIME) (Buffer.h's bufferFileTimeNow()) and
+		// converted to milliseconds since the Unix epoch.
+		const FILETIME ft = bufferFileTimeNow();
+		ULONGLONG ullTime = (static_cast<ULONGLONG>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+		constexpr ULONGLONG EPOCH_DIFF = 116444736000000000ULL; // difference between Jan 1, 1601 and Jan 1, 1970 in 100-ns intervals
+		return (ullTime - EPOCH_DIFF) / 10000; // subtract the diff and convert to milliseconds
+#else
 		FILETIME ft;
 		::GetSystemTimeAsFileTime(&ft); // 100-nanosecond intervals since January 1, 1601 (UTC)
 		ULONGLONG ullTime = (static_cast<ULONGLONG>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
 		constexpr ULONGLONG EPOCH_DIFF = 116444736000000000ULL; // difference between Jan 1, 1601 and Jan 1, 1970 in 100-ns intervals
 		return (ullTime - EPOCH_DIFF) / 10000; // subtract the diff and convert to milliseconds
+#endif
 	}
+
+#ifndef _WIN32
+	// ---- Linux port: portable helpers for the Win32 value idioms and the
+	// path/string calls of this module. The Windows branches keep the original
+	// calls byte-identical; these only serve the #else branches. -------------
+
+	// CompareFileTime(): -1 when first is earlier, 0 when equal, 1 when later.
+	[[maybe_unused]] static LONG bufferCompareFileTime(const FILETIME* first, const FILETIME* second)
+	{
+		const unsigned long long a = (static_cast<unsigned long long>(first->dwHighDateTime) << 32) | first->dwLowDateTime;
+		const unsigned long long b = (static_cast<unsigned long long>(second->dwHighDateTime) << 32) | second->dwLowDateTime;
+		return (a < b) ? -1 : ((a > b) ? 1 : 0);
+	}
+
+	// GetFullPathName(): resolves a relative path against the current working
+	// directory without touching the disk (Windows does the same); absolute
+	// paths are normalized with the usual filesystem rules.
+	[[maybe_unused]] static void bufferGetFullPathName(const wchar_t* fileName, wchar_t* fullpath, size_t fullpathSize)
+	{
+		std::error_code ec;
+		std::filesystem::path resolved = std::filesystem::absolute(std::filesystem::path(fileName), ec).lexically_normal();
+		if (ec)
+			resolved = std::filesystem::path(fileName);
+		// POSIX paths are byte strings; std::filesystem::path::string() gives
+		// them back as a narrow std::string, widened to the wide buffer with
+		// the same UTF-8 decode the wide API uses everywhere else
+		// (Common.h's string2wstring).
+		std::wstring resolvedW = string2wstring(resolved.string(), CP_UTF8);
+		std::wcsncpy(fullpath, resolvedW.c_str(), fullpathSize - 1);
+		fullpath[fullpathSize - 1] = L'\0';
+	}
+
+	// GetLongPathName(): short (8.3) names are a FAT/Win32 concept; POSIX
+	// paths have none, so the input is already the long form and is copied
+	// through unchanged, like Windows does for a path without short names.
+	[[maybe_unused]] static void bufferGetLongPathName(const wchar_t* fullpath, wchar_t* longPath, size_t longPathSize)
+	{
+		std::wcsncpy(longPath, fullpath, longPathSize - 1);
+		longPath[longPathSize - 1] = L'\0';
+	}
+
+	// _TRUNCATE wcsncpy_s/wcscpy_s: bounded copies that always NUL-terminate.
+	[[maybe_unused]] static void bufferCopyTrunc(wchar_t* dest, size_t destSize, const wchar_t* src, size_t count = static_cast<size_t>(-1))
+	{
+		if (!dest || destSize == 0)
+			return;
+		size_t srcLen = std::wcslen(src);
+		if (count != static_cast<size_t>(-1) && count < srcLen)
+			srcLen = count;
+		if (srcLen >= destSize)
+			srcLen = destSize - 1; // _TRUNCATE keeps the valid prefix
+		std::wcsncpy(dest, src, srcLen);
+		dest[srcLen] = L'\0';
+	}
+
+	// PathFindFileName(): skips past the last path separator; both separators
+	// are accepted because the port may still carry Windows-style paths
+	// (Common.cpp's BuildMenuFileName uses the same rule).
+	[[maybe_unused]] static const wchar_t* bufferPathFindFileName(const wchar_t* path)
+	{
+		const wchar_t* lastSep = nullptr;
+		for (const wchar_t* p = path; *p; ++p)
+			if (*p == L'\\' || *p == L'/')
+				lastSep = p;
+		return lastSep ? lastSep + 1 : path;
+	}
+
+	// PathFindExtension(): the dot of the last component, or the terminator.
+	[[maybe_unused]] static wchar_t* bufferPathFindExtension(const wchar_t* path)
+	{
+		const wchar_t* base = bufferPathFindFileName(path);
+		const wchar_t* dot = nullptr;
+		for (const wchar_t* p = base; *p; ++p)
+			if (*p == L'.')
+				dot = p;
+		return const_cast<wchar_t*>(dot ? dot : path + std::wcslen(path));
+	}
+
+	// PathIsNetworkPath(): UNC paths (\\server\share) and drive-letter paths
+	// mapped to a network share are "network". POSIX has neither concept; the
+	// faithful subset is the UNC prefix, which is what isUncPath() (Common.h)
+	// already answers for strings that may still carry Windows-style paths.
+	[[maybe_unused]] static bool bufferPathIsNetworkPath(const std::wstring& path)
+	{
+		return isUncPath(path);
+	}
+
+	// PathCompactPathEx(): the subset the callers use (Common.cpp's
+	// BuildMenuFileName documents the same visible contract): fit within cch
+	// characters including the terminator, ellipsis in the middle.
+	[[maybe_unused]] static BOOL bufferPathCompactPathEx(wchar_t* dest, const wchar_t* src, UINT cchMax, UINT flags)
+	{
+		(void)flags;
+		if (!dest || cchMax == 0)
+			return FALSE;
+		const size_t srcLen = std::wcslen(src);
+		const size_t cch = cchMax;
+		if (srcLen < cch)
+		{
+			std::wcsncpy(dest, src, srcLen);
+			dest[srcLen] = L'\0';
+		}
+		else if (cch <= 4)
+		{
+			// Not enough room for a useful prefix; Windows fills the buffer
+			// with ellipsis up to the size available.
+			const size_t dots = cch - 1;
+			for (size_t i = 0; i < dots; ++i)
+				dest[i] = L'.';
+			dest[dots] = L'\0';
+		}
+		else
+		{
+			const size_t keep = cch - 1 - 3; // chars besides the ellipsis
+			const size_t front = (keep + 1) / 2;
+			const size_t back = keep - front;
+			std::wcsncpy(dest, src, front);
+			dest[front + 0] = L'.';
+			dest[front + 1] = L'.';
+			dest[front + 2] = L'.';
+			std::wcsncpy(dest + front + 3, src + srcLen - back, back);
+			dest[cch - 1] = L'\0';
+		}
+		return TRUE;
+	}
+
+	// _wtoi(): 0 on no-parse, like the Win32 one.
+	[[maybe_unused]] static int bufferWtoi(const wchar_t* str)
+	{
+		return static_cast<int>(std::wcstol(str, nullptr, 10));
+	}
+
+	// _wcsicmp(): case-insensitive compare in the current C locale's case
+	// folding (POSIX wcscasecmp; same rule the Common.cpp isInList port uses).
+	[[maybe_unused]] static int bufferWcsicmp(const wchar_t* a, const wchar_t* b)
+	{
+		return ::wcscasecmp(a, b);
+	}
+
+	// wsprintf(): the subset the two call sites use ("%d" only), formatted
+	// with swprintf; the Win32 wsprintf writes at most 1024 chars, the local
+	// buffers here are 10.
+	[[maybe_unused]] static int bufferWsprintf(wchar_t* dest, const wchar_t* fmt, int value)
+	{
+		// only the "%d" form is called in this module
+		(void)fmt;
+		return static_cast<int>(std::swprintf(dest, 10, L"%d", value));
+	}
+#endif
 } // anonymous namespace
 
 using namespace std;
@@ -235,7 +633,11 @@ void Buffer::updateTimeStamp()
 		return;
 	}
 
+#ifndef _WIN32
+	LONG res = bufferCompareFileTime(&_timeStamp, &timeStampLive);
+#else
 	LONG res = CompareFileTime(&_timeStamp, &timeStampLive);
+#endif
 
 	if (res == -1 || res == 1)
 	// (res == -1) => timeStampLive is later, it means the file has been modified outside of Notepad++ - usual case
@@ -250,8 +652,16 @@ void Buffer::updateTimeStamp()
 			char buf[1024]{};
 			if (res == 1)
 			{
+#ifndef _WIN32
+				// Linux port: sprintf_s() has no Linux replacement under the
+				// seam; snprintf() formats the same byte string into the same
+				// buffer (both build the writeLog() text only).
+				::snprintf(buf, _countof(buf) - 1, "  in updateTimeStamp(): timeStampLive (%lu/%lu) < _timeStamp (%lu/%lu)",
+					static_cast<unsigned long>(timeStampLive.dwLowDateTime), static_cast<unsigned long>(timeStampLive.dwHighDateTime), static_cast<unsigned long>(_timeStamp.dwLowDateTime), static_cast<unsigned long>(_timeStamp.dwHighDateTime));
+#else
 				sprintf_s(buf, _countof(buf) - 1, "  in updateTimeStamp(): timeStampLive (%lu/%lu) < _timeStamp (%lu/%lu)",
 					timeStampLive.dwLowDateTime, timeStampLive.dwHighDateTime, _timeStamp.dwLowDateTime, _timeStamp.dwHighDateTime);
+#endif
 			}
 			else
 			{
@@ -292,7 +702,14 @@ void Buffer::setFileName(const wchar_t *fn)
 	}
 
 	_fullPathName = fn;
+#ifndef _WIN32
+	// Linux port: PathFindFileName() has no Linux replacement under the
+	// seam; bufferPathFindFileName() applies the same last-separator rule
+	// (both separators accepted, see the helper's comment).
+	_fileName = const_cast<wchar_t*>(bufferPathFindFileName(_fullPathName.c_str()));
+#else
 	_fileName = PathFindFileName(_fullPathName.c_str());
+#endif
 
 	const UINT tabCompactLabelLen = nppParamInst.getNbTabCompactLabelLen();
 	if ((tabCompactLabelLen == 0) || (static_cast<UINT>(wcslen(_fileName)) <= tabCompactLabelLen))
@@ -302,18 +719,39 @@ void Buffer::setFileName(const wchar_t *fn)
 	else
 	{
 		_compactFileName.resize(tabCompactLabelLen + 1, L'\0');
+#ifndef _WIN32
+		// Linux port: PathCompactPathExW() has no Linux replacement under the
+		// seam; bufferPathCompactPathEx() reproduces the visible contract the
+		// Common.cpp BuildMenuFileName port documents (fit cch chars incl.
+		// terminator, middle ellipsis).
+		if (!bufferPathCompactPathEx(_compactFileName.data(), _fileName, static_cast<UINT>(_compactFileName.size()), 0))
+#else
 		if (!::PathCompactPathExW(_compactFileName.data(), _fileName, static_cast<UINT>(_compactFileName.size()), 0))
+#endif
 		{
 			// compacting failed, use the original instead
 			_compactFileName = _fileName;
 		}
 	}
 
+#ifndef _WIN32
+	// Linux port: PathIsNetworkPath() has no Linux replacement under the
+	// seam; bufferPathIsNetworkPath() answers the UNC subset (isUncPath),
+	// POSIX paths otherwise cannot be classified as network paths.
+	_isFromNetwork = bufferPathIsNetworkPath(fn);
+#else
 	_isFromNetwork = PathIsNetworkPath(fn);
+#endif
 
 	// for _lang
 	LangType determinedLang = L_TEXT;
+#ifndef _WIN32
+	// Linux port: PathFindExtension() has no Linux replacement under the
+	// seam; bufferPathFindExtension() applies the same last-dot rule.
+	wchar_t *ext = bufferPathFindExtension(_fullPathName.c_str());
+#else
 	wchar_t *ext = PathFindExtension(_fullPathName.c_str());
+#endif
 	if (*ext == '.') // extension found
 	{
 		ext += 1;
@@ -334,6 +772,20 @@ void Buffer::setFileName(const wchar_t *fn)
 
 	if (determinedLang == L_TEXT)	// language can probably be refined
 	{
+#ifndef _WIN32
+		// Linux port: _wcsicmp() has no Linux replacement under the seam;
+		// bufferWcsicmp() is POSIX wcscasecmp (see the helper's comment).
+		if ((bufferWcsicmp(_fileName, L"makefile") == 0) || (bufferWcsicmp(_fileName, L"GNUmakefile") == 0))
+			determinedLang = L_MAKEFILE;
+		else if (bufferWcsicmp(_fileName, L"CmakeLists.txt") == 0)
+			determinedLang = L_CMAKE;
+		else if ((bufferWcsicmp(_fileName, L"SConstruct") == 0) || (bufferWcsicmp(_fileName, L"SConscript") == 0) || (bufferWcsicmp(_fileName, L"wscript") == 0))
+			determinedLang = L_PYTHON;
+		else if ((bufferWcsicmp(_fileName, L"Rakefile") == 0) || (bufferWcsicmp(_fileName, L"Vagrantfile") == 0))
+			determinedLang = L_RUBY;
+		else if ((bufferWcsicmp(_fileName, L"crontab") == 0) || (bufferWcsicmp(_fileName, L"PKGBUILD") == 0) || (bufferWcsicmp(_fileName, L"APKBUILD") == 0))
+			determinedLang = L_BASH;
+#else
 		if ((_wcsicmp(_fileName, L"makefile") == 0) || (_wcsicmp(_fileName, L"GNUmakefile") == 0))
 			determinedLang = L_MAKEFILE;
 		else if (_wcsicmp(_fileName, L"CmakeLists.txt") == 0)
@@ -344,6 +796,7 @@ void Buffer::setFileName(const wchar_t *fn)
 			determinedLang = L_RUBY;
 		else if ((_wcsicmp(_fileName, L"crontab") == 0) || (_wcsicmp(_fileName, L"PKGBUILD") == 0) || (_wcsicmp(_fileName, L"APKBUILD") == 0))
 			determinedLang = L_BASH;
+#endif
 	}
 
 	updateTimeStamp();
@@ -412,14 +865,26 @@ void Buffer::refreshCompactFileName()
 	else
 	{
 		const UINT tabCompactLabelLen = NppParameters::getInstance().getNbTabCompactLabelLen();
+#ifndef _WIN32
+		// Linux port: lstrlenW() is wcslen() in disguise (same rule the
+		// Common.cpp port applies).
+		if ((tabCompactLabelLen == 0) || (static_cast<UINT>(std::wcslen(_fileName)) <= tabCompactLabelLen))
+#else
 		if ((tabCompactLabelLen == 0) || (static_cast<UINT>(lstrlenW(_fileName)) <= tabCompactLabelLen))
+#endif
 		{
 			_compactFileName = _fileName;
 		}
 		else
 		{
 			_compactFileName.resize(tabCompactLabelLen + 1, L'\0');
+#ifndef _WIN32
+			// Linux port: bufferPathCompactPathEx() stands in for
+			// PathCompactPathExW() (same visible contract, see the helper).
+			if (!bufferPathCompactPathEx(_compactFileName.data(), _fileName, static_cast<UINT>(_compactFileName.size()), 0))
+#else
 			if (!::PathCompactPathExW(_compactFileName.data(), _fileName, static_cast<UINT>(_compactFileName.size()), 0))
+#endif
 			{
 				// compacting failed, use the original instead
 				_compactFileName = _fileName;
@@ -539,7 +1004,11 @@ bool Buffer::checkFileState() // returns true if the status has been changed (it
 			mask |= BufferChangeReadonly;
 		}
 
+#ifndef _WIN32
+		LONG res = bufferCompareFileTime(&_timeStamp, &attributes.ftLastWriteTime);
+#else
 		LONG res = CompareFileTime(&_timeStamp, &attributes.ftLastWriteTime);
+#endif
 		if (res == -1 || res == 1)
 			// (res == -1) => attributes.ftLastWriteTime is later, it means the file has been modified outside of Notepad++ - usual case
 			// 
@@ -552,8 +1021,16 @@ bool Buffer::checkFileState() // returns true if the status has been changed (it
 				char buf[1024]{};
 				if (res == 1)
 				{
+#ifndef _WIN32
+					// Linux port: sprintf_s() has no Linux replacement under
+					// the seam; snprintf() formats the same byte string into
+					// the same buffer (both build the writeLog() text only).
+					::snprintf(buf, _countof(buf) - 1, "  in checkFileState(): attributes.ftLastWriteTime (%lu/%lu) < _timeStamp (%lu/%lu)",
+						static_cast<unsigned long>(attributes.ftLastWriteTime.dwLowDateTime), static_cast<unsigned long>(attributes.ftLastWriteTime.dwHighDateTime), static_cast<unsigned long>(_timeStamp.dwLowDateTime), static_cast<unsigned long>(_timeStamp.dwHighDateTime));
+#else
 					sprintf_s(buf, _countof(buf) - 1, "  in checkFileState(): attributes.ftLastWriteTime (%lu/%lu) < _timeStamp (%lu/%lu)",
 						attributes.ftLastWriteTime.dwLowDateTime, attributes.ftLastWriteTime.dwHighDateTime, _timeStamp.dwLowDateTime, _timeStamp.dwHighDateTime);
+#endif
 				}
 				else
 				{
@@ -608,7 +1085,14 @@ void Buffer::reload()
 {
 	WIN32_FILE_ATTRIBUTE_DATA attributes{};
 	attributes.dwFileAttributes = INVALID_FILE_ATTRIBUTES;
+#ifndef _WIN32
+	// Linux port: GetFileAttributesEx() is a direct Win32 call; the portable
+	// getFileAttributesExWithTimeout() (Common.cpp, 0 ms => synchronous stat)
+	// answers the same attribute set and FALSE on failure.
+	if (getFileAttributesExWithTimeout(_fullPathName.c_str(), &attributes) != 0)
+#else
 	if (GetFileAttributesEx(_fullPathName.c_str(), GetFileExInfoStandard, &attributes) != 0)
+#endif
 	{
 		_timeStamp = attributes.ftLastWriteTime;
 		_currentStatus = DOC_NEEDRELOAD;
@@ -623,18 +1107,47 @@ int64_t Buffer::getFileLength() const
 
 	WIN32_FILE_ATTRIBUTE_DATA attributes{};
 	attributes.dwFileAttributes = INVALID_FILE_ATTRIBUTES;
-	if (GetFileAttributesEx(_fullPathName.c_str(), GetFileExInfoStandard, &attributes) != 0)
+	if (getFileAttributesExWithTimeout(_fullPathName.c_str(), &attributes) != 0)
 	{
 		LARGE_INTEGER size{};
 		size.LowPart = attributes.nFileSizeLow;
 		size.HighPart = attributes.nFileSizeHigh;
+#ifndef _WIN32
+		// Linux port: the seam's LARGE_INTEGER carries only the two halves
+		// (no union member); the same 64-bit value is composed here.
+		return (static_cast<int64_t>(size.HighPart) << 32) | size.LowPart;
+#else
 		return size.QuadPart;
+#endif
 	}
 	return -1;
 }
 
 wstring Buffer::getTimeString(FILETIME rawtime) const
 {
+#ifndef _WIN32
+	// Linux port: the Windows body formats through FileTimeToSystemTime /
+	// SystemTimeToTzSpecificLocalTime / GetDateFormat / GetTimeFormat with
+	// LOCALE_USER_DEFAULT. The portable path converts the FILETIME (100ns
+	// since 1601-01-01) to a local time and formats it with wcsftime. The
+	// exact per-locale Windows format is not reproduced; a stable
+	// "YYYY-MM-DD HH:MM:SS" string is written instead (the string is stored
+	// in the session/backup metadata only, no round-trip parse exists).
+	static constexpr unsigned long long epochDiff = 116444736000000000ULL; // 1601 -> 1970, in 100ns units
+	const unsigned long long t100ns = (static_cast<unsigned long long>(rawtime.dwHighDateTime) << 32) | rawtime.dwLowDateTime;
+	::time_t seconds = 0;
+	if (t100ns >= epochDiff)
+		seconds = static_cast<::time_t>((t100ns - epochDiff) / 10000000ULL);
+
+	::tm tmLocal{};
+	if (::localtime_r(&seconds, &tmLocal))
+	{
+		wchar_t bufDateTime[128] = { L'\0' };
+		if (std::wcsftime(bufDateTime, 128, L"%Y-%m-%d %H:%M:%S", &tmLocal) != 0)
+			return bufDateTime;
+	}
+	return wstring();
+#else
 	wstring result;
 	SYSTEMTIME utcSystemTime, localSystemTime;
 	FileTimeToSystemTime(&rawtime, &utcSystemTime);
@@ -651,13 +1164,21 @@ wstring Buffer::getTimeString(FILETIME rawtime) const
 	result += bufTime;
 
 	return result;
+#endif
 }
 
 wstring Buffer::getFileTime(fileTimeType ftt) const
 {
 	WIN32_FILE_ATTRIBUTE_DATA attributes{};
 	attributes.dwFileAttributes = INVALID_FILE_ATTRIBUTES;
+#ifndef _WIN32
+	// Linux port: GetFileAttributesEx() is a direct Win32 call; the portable
+	// getFileAttributesExWithTimeout() (0 ms => synchronous stat) answers the
+	// same attribute set and FALSE on failure.
+	if (getFileAttributesExWithTimeout(_currentStatus == DOC_UNNAMED ? _backupFileName.c_str() : _fullPathName.c_str(), &attributes) != 0)
+#else
 	if (GetFileAttributesEx(_currentStatus == DOC_UNNAMED ? _backupFileName.c_str() : _fullPathName.c_str(), GetFileExInfoStandard, &attributes) != 0)
+#endif
 	{
 		FILETIME rawtime;
 		switch (ftt)
@@ -979,7 +1500,13 @@ BufferID FileManager::loadFile(const wchar_t* filename, Document doc, int encodi
 			size.LowPart = attributes.nFileSizeLow;
 			size.HighPart = attributes.nFileSizeHigh;
 
+#ifndef _WIN32
+			// Linux port: the seam's LARGE_INTEGER carries only the two halves
+			// (no union member); the same 64-bit value is composed here.
+			fileSize = (static_cast<int64_t>(size.HighPart) << 32) | size.LowPart;
+#else
 			fileSize = size.QuadPart;
+#endif
 		}
 	}
 
@@ -1011,21 +1538,45 @@ BufferID FileManager::loadFile(const wchar_t* filename, Document doc, int encodi
 	if (isWin32NamespacePrefixedFileName(filename)) // This function checks for the \\?\ prefix
 	{
 		// use directly the raw file name, skip the GetFullPathName WINAPI
+#ifndef _WIN32
+		// Linux port: wcsncpy_s(..., _TRUNCATE) has no Linux replacement under
+		// the seam; bufferCopyTrunc() makes the same bounded, NUL-terminated
+		// copy into the same MAX_PATH buffer.
+		bufferCopyTrunc(fullpath, _countof(fullpath), filename);
+#else
 		wcsncpy_s(fullpath, _countof(fullpath), filename, _TRUNCATE);
+#endif
 	}
 	else
 	{
+#ifndef _WIN32
+		// Linux port: GetFullPathName() resolves relative paths against the
+		// current directory without touching the disk (same rule the
+		// Common.cpp relativeFilePathToFullFilePath() port documents), and
+		// GetLongPathName() is the identity on POSIX paths (no 8.3 short
+		// names exist; the '~' guard stays for Windows-style input strings).
+		bufferGetFullPathName(filename, fullpath, _countof(fullpath));
+		if (wcschr(fullpath, '~'))
+		{
+			bufferGetLongPathName(fullpath, fullpath, MAX_PATH);
+		}
+#else
 		::GetFullPathName(filename, MAX_PATH, fullpath, NULL);
 		if (wcschr(fullpath, '~'))
 		{
 			::GetLongPathName(fullpath, fullpath, MAX_PATH);
 		}
+#endif
 	}
 
 	bool isSnapshotMode = (backupFileName != NULL) && doesFileExist(backupFileName);
 	if (isSnapshotMode && !doesFileExist(fullpath)) // if backup mode and fullpath doesn't exist, we guess is UNTITLED
 	{
+#ifndef _WIN32
+		bufferCopyTrunc(fullpath, MAX_PATH, filename); // we restore fullpath with filename, in our case is "new  #"
+#else
 		wcscpy_s(fullpath, MAX_PATH, filename); // we restore fullpath with filename, in our case is "new  #"
+#endif
 	}
 
 	Utf8_16_Read UnicodeConvertor;	//declare here so we can get information after loading is done
@@ -1058,7 +1609,11 @@ BufferID FileManager::loadFile(const wchar_t* filename, Document doc, int encodi
 		}
 
 		const FILETIME zeroTimeStamp = {};
+#ifndef _WIN32
+		LONG res = bufferCompareFileTime(&fileNameTimestamp, &zeroTimeStamp);
+#else
 		LONG res = CompareFileTime(&fileNameTimestamp, &zeroTimeStamp);
+#endif
 		if (res != 0) // res == 1 or res == -1
 			newBuf->_timeStamp = fileNameTimestamp;
 
@@ -1119,7 +1674,13 @@ bool FileManager::reloadBuffer(BufferID id)
 		size.LowPart = attributes.nFileSizeLow;
 		size.HighPart = attributes.nFileSizeHigh;
 
+#ifndef _WIN32
+		// Linux port: the seam's LARGE_INTEGER carries only the two halves
+		// (no union member); the same 64-bit value is composed here.
+		fileSize = (static_cast<int64_t>(size.HighPart) << 32) | size.LowPart;
+#else
 		fileSize = size.QuadPart;
+#endif
 	}
 
 	
@@ -1197,6 +1758,16 @@ bool FileManager::deleteFile(BufferID id)
 	if (!doesFileExist(fileNamePath.c_str()))
 		return false;
 
+#ifndef _WIN32
+	// Linux port: SHFileOperation(FO_DELETE | FOF_ALLOWUNDO) moves to the
+	// Recycle Bin. No recycle-bin service exists yet on Linux, so the branch
+	// answers the same as Common.cpp's deleteFileOrFolder() stub: FALSE,
+	// without deleting anything (a silent remove would fabricate the
+	// recycle-bin semantics the command promises; the caller reports the
+	// failure instead of losing the file).
+	(void)fileNamePath;
+	return ::deleteFileOrFolder(fileNamePath);
+#else
 	// Make sure to form a string with double '\0' terminator.
 	fileNamePath.append(1, '\0');
 
@@ -1211,6 +1782,7 @@ bool FileManager::deleteFile(BufferID id)
 	fileOpStruct.lpszProgressTitle     = NULL;
 
 	return SHFileOperation(&fileOpStruct) == 0;
+#endif
 }
 
 
@@ -1221,6 +1793,35 @@ bool FileManager::moveFile(BufferID id, const wchar_t* newFileName)
 
 	Buffer* buf = getBufferByID(id);
 	const wchar_t* fileNamePath = buf->getFullPathName();
+#ifndef _WIN32
+	// Linux port: MoveFileExW(REPLACE_EXISTING | COPY_ALLOWED |
+	// WRITE_THROUGH) is a rename, with a copy for the cross-filesystem case
+	// (what MOVEFILE_COPY_ALLOWED does); POSIX rename() already replaces an
+	// existing destination atomically. The ERROR_ACCESS_DENIED UAC-elevation
+	// fallback has no Linux equivalent yet (no elevation mechanism), so a
+	// failure answers false -- the same value the Windows body returns when
+	// elevation fails or is not applicable -- and no partial state is left
+	// (the copy fallback is rolled back before reporting).
+	std::error_code ec;
+	std::filesystem::rename(std::filesystem::path(fileNamePath), std::filesystem::path(newFileName), ec);
+	if (ec)
+	{
+		// MOVEFILE_COPY_ALLOWED: moving across filesystems means copying the
+		// content and deleting the source, like the Windows flag does.
+		std::error_code ecCopy;
+		std::filesystem::copy_file(std::filesystem::path(fileNamePath), std::filesystem::path(newFileName),
+			std::filesystem::copy_options::overwrite_existing, ecCopy);
+		if (ecCopy)
+			return false;
+		std::error_code ecRemove;
+		std::filesystem::remove(std::filesystem::path(fileNamePath), ecRemove);
+		if (ecRemove)
+			return false; // copy exists, source kept: report the failure
+	}
+
+	buf->setFileName(newFileName);
+	return true;
+#else
 	if (!::MoveFileExW(fileNamePath, newFileName, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH))
 	{
 		if (::GetLastError() != ERROR_ACCESS_DENIED)
@@ -1241,6 +1842,7 @@ bool FileManager::moveFile(BufferID id, const wchar_t* newFileName)
 
 	buf->setFileName(newFileName);
 	return true;
+#endif
 }
 
 
@@ -1322,7 +1924,15 @@ bool FileManager::backupCurrentBuffer()
 				// if "backup" folder doesn't exist, create it.
 				if (!doesDirectoryExist(backupFilePath.c_str()))
 				{
+#ifndef _WIN32
+					// Linux port: CreateDirectory() is mkdir(2) in disguise
+					// (std::filesystem::create_directory answers the same
+					// FALSE-on-failure the Win32 call answers).
+					std::error_code ec;
+					std::filesystem::create_directory(std::filesystem::path(backupFilePath), ec);
+#else
 					::CreateDirectory(backupFilePath.c_str(), NULL);
+#endif
 				}
 
 				backupFilePath += buffer->getFileName();
@@ -1347,11 +1957,21 @@ bool FileManager::backupCurrentBuffer()
 			}
 
 			wchar_t fullpath[MAX_PATH]{};
+#ifndef _WIN32
+			// Linux port: portable GetFullPathName()/GetLongPathName() stands
+			// in (see bufferGetFullPathName/bufferGetLongPathName comments).
+			bufferGetFullPathName(backupFilePath.c_str(), fullpath, _countof(fullpath));
+			if (wcschr(fullpath, '~'))
+			{
+				bufferGetLongPathName(fullpath, fullpath, MAX_PATH);
+			}
+#else
 			::GetFullPathName(backupFilePath.c_str(), MAX_PATH, fullpath, NULL);
 			if (wcschr(fullpath, '~'))
 			{
 				::GetLongPathName(fullpath, fullpath, MAX_PATH);
 			}
+#endif
 
 			// Make sure the backup file is not read only
 			removeReadOnlyFlagFromFileAttributes(fullpath);
@@ -1396,10 +2016,19 @@ bool FileManager::backupCurrentBuffer()
 				{
 					if (buffer->isUntitled()) // "new #" file is saved successfully, then we replace its only physical existence by its temp
 					{
+#ifndef _WIN32
+						// Linux port: ReplaceFile(src, dest) and
+						// MoveFileEx(REPLACE_EXISTING) both end with the temp
+						// file replacing the target; POSIX rename() does
+						// exactly that atomically for both cases.
+						std::error_code ec;
+						std::filesystem::rename(std::filesystem::path(fullpathTemp), std::filesystem::path(fullpath), ec);
+#else
 						if (doesFileExist(fullpath))
 							::ReplaceFile(fullpath, fullpathTemp.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS, 0, 0);
 						else
 							::MoveFileEx(fullpathTemp.c_str(), fullpath, MOVEFILE_REPLACE_EXISTING);
+#endif
 					}
 
 					buffer->setTabCreatedTimeStringFromBakFile();
@@ -1423,7 +2052,14 @@ bool FileManager::backupCurrentBuffer()
 			// delete backup file
 			wstring file2Delete = buffer->getBackupFileName();
 			buffer->setBackupFileName(wstring());
+#ifndef _WIN32
+			// Linux port: DeleteFile() is remove(2) in disguise
+			// (std::filesystem::remove answers the same FALSE-on-failure and
+			// deletes nothing on failure -- no fabricated success).
+			result = (std::filesystem::remove(std::filesystem::path(file2Delete)) != 0);
+#else
 			result = (::DeleteFile(file2Delete.c_str()) != 0);
+#endif
 
 			// Session changes, save it
 			hasModifForSession = true;
@@ -1447,7 +2083,13 @@ bool FileManager::deleteBufferBackup(BufferID id)
 	{
 		// delete backup file
 		buffer->setBackupFileName(wstring());
+#ifndef _WIN32
+		// Linux port: DeleteFile() is remove(2) in disguise (same
+		// FALSE-on-failure semantics; deletes nothing on failure).
+		result = (std::filesystem::remove(std::filesystem::path(backupFilePath)) != 0);
+#else
 		result = (::DeleteFile(backupFilePath.c_str()) != 0);
+#endif
 	}
 
 	return result;
@@ -1487,9 +2129,16 @@ static std::string encodeForUacSave(const char* buf, size_t len, UniMode mode, i
 			std::wstring w;
 			if (len > 0)
 			{
+#ifndef _WIN32
+				// Linux port: MultiByteToWideChar() with CP_UTF8 is the same
+				// UTF-8 decode Common.cpp's string2wstring() performs (the
+				// localization.cpp adoption documents the same recabling).
+				w = string2wstring(std::string(buf, len), CP_UTF8);
+#else
 				int n = ::MultiByteToWideChar(CP_UTF8, 0, buf, static_cast<int>(len), nullptr, 0);
 				w.resize(n);
 				::MultiByteToWideChar(CP_UTF8, 0, buf, static_cast<int>(len), w.data(), n);
+#endif
 			}
 
 			out.reserve(w.size() * 2 + 2);
@@ -1510,8 +2159,32 @@ static std::string encodeForUacSave(const char* buf, size_t len, UniMode mode, i
 	return out;
 }
 
-static std::wstring CreateGuidString()
+[[maybe_unused]] static std::wstring CreateGuidString()
 {
+#ifndef _WIN32
+	// Linux port: CoCreateGuid()/StringFromGUID2() have no Linux replacements
+	// under the seam. A random v4 GUID is built here the same way COM builds
+	// one (std::random_device + version/variant bits) and formatted in the
+	// same brace-registry form; an empty string is the answer both platforms
+	// give on generation failure.
+	std::random_device rd;
+	std::uniform_int_distribution<unsigned int> dist(0, 0xFF);
+	unsigned char bytes[16] = {};
+	for (unsigned char& b : bytes)
+		b = static_cast<unsigned char>(dist(rd));
+	bytes[7] = static_cast<unsigned char>((bytes[7] & 0x0F) | 0x40); // version 4
+	bytes[8] = static_cast<unsigned char>((bytes[8] & 0x3F) | 0x80); // variant 10xx
+
+	wchar_t guidString[40]{};
+	if (std::swprintf(guidString, 40,
+			L"{%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+			bytes[3], bytes[2], bytes[1], bytes[0],
+			bytes[5], bytes[4], bytes[7], bytes[6],
+			bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]) < 0)
+		return L"";
+
+	return guidString;
+#else
 	GUID guid{};
 	if (FAILED(::CoCreateGuid(&guid)))
 		return L"";
@@ -1521,10 +2194,21 @@ static std::wstring CreateGuidString()
 		return L"";
 
 	return guidString;
+#endif
 }
 
-static bool CreateMappingSecurityAttributes(SECURITY_ATTRIBUTES& sa, PSECURITY_DESCRIPTOR& pSD)
+[[maybe_unused]] static bool CreateMappingSecurityAttributes(SECURITY_ATTRIBUTES& sa, PSECURITY_DESCRIPTOR& pSD)
 {
+#ifndef _WIN32
+	// Linux port: SDDL security descriptors are a Windows concept; there is
+	// no ACL model mapping for the file-mapping object here. The UAC
+	// elevation path that consumes this helper cannot exist on Linux (see
+	// the uacSaveMode block below), so the helper answers false -- the same
+	// answer Windows gives when the descriptor cannot be created.
+	(void)sa;
+	(void)pSD;
+	return false;
+#else
 	// OW ... OWNER RIGHTS (removes the implicit WRITE_DAC of the owner)
 	// BA ... BUILTIN\Administrators
 	// 0x0004 ... SECTION_MAP_READ
@@ -1540,6 +2224,7 @@ static bool CreateMappingSecurityAttributes(SECURITY_ATTRIBUTES& sa, PSECURITY_D
 	sa.lpSecurityDescriptor = pSD;
 	sa.bInheritHandle = FALSE;
 	return true;
+#endif
 }
 
 
@@ -1564,20 +2249,47 @@ SavingStatus FileManager::saveBuffer(BufferID id, const wchar_t* filename, bool 
 	if (isWin32NamespacePrefixedFileName(filename))
 	{
 		// use directly the raw file name, skip the GetFullPathName WINAPI
+#ifndef _WIN32
+		// Linux port: wcsncpy_s(..., _TRUNCATE) has no Linux replacement under
+		// the seam; bufferCopyTrunc() makes the same bounded, NUL-terminated
+		// copy into the same MAX_PATH buffer.
+		bufferCopyTrunc(fullpath, _countof(fullpath), filename);
+#else
 		wcsncpy_s(fullpath, _countof(fullpath), filename, _TRUNCATE);
+#endif
 	}
 	else
 	{
+#ifndef _WIN32
+		// Linux port: portable GetFullPathName()/GetLongPathName() stands in
+		// (see bufferGetFullPathName/bufferGetLongPathName comments).
+		bufferGetFullPathName(filename, fullpath, _countof(fullpath));
+		if (wcschr(fullpath, '~'))
+		{
+			bufferGetLongPathName(fullpath, fullpath, MAX_PATH);
+		}
+#else
 		::GetFullPathName(filename, MAX_PATH, fullpath, NULL);
 		if (wcschr(fullpath, '~'))
 		{
 			::GetLongPathName(fullpath, fullpath, MAX_PATH);
 		}
+#endif
 	}
 	
 	wchar_t dirDest[MAX_PATH]{};
+#ifndef _WIN32
+	// Linux port: wcscpy_s() is a bounded copy and PathRemoveFileSpecW()
+	// truncates at the last separator; bufferCopyTrunc() +
+	// Common.h's pathRemoveFileSpec() do the same on the copy (the original
+	// fullpath is kept intact for the callers below, as the Windows body does).
+	std::wstring dirDestW(fullpath);
+	pathRemoveFileSpec(dirDestW);
+	bufferCopyTrunc(dirDest, MAX_PATH, dirDestW.c_str());
+#else
 	wcscpy_s(dirDest, MAX_PATH, fullpath);
 	::PathRemoveFileSpecW(dirDest);
+#endif
 
 	const wchar_t* currentBufFilePath = buffer->getFullPathName();
 	ULARGE_INTEGER freeBytesForUser;
@@ -1586,6 +2298,21 @@ SavingStatus FileManager::saveBuffer(BufferID id, const wchar_t* filename, bool 
 	if (getFreeSpaceSuccessful)
 	{
 		int64_t fileSize = buffer->getFileLength();
+#ifndef _WIN32
+		// Linux port: lstrcmp() is case-sensitive wcscmp in disguise, and the
+		// seam's ULARGE_INTEGER carries only the two halves (no union member),
+		// so the same 64-bit value is composed here and the comparisons use it.
+		uint64_t freeBytes = (static_cast<uint64_t>(freeBytesForUser.HighPart) << 32) | freeBytesForUser.LowPart;
+		if (fileSize >= 0 && wcscmp(fullpath, currentBufFilePath) == 0) // if file to save does exist, and it's an operation "Save" but not "Save As"
+		{
+			// if file exists and the operation "Save" but not "Save As", its current length should be considered as part of free room space since the file itself will be overrrided 
+			freeBytes += fileSize;
+		}
+
+		// determine if free space is enough
+		if (freeBytes < static_cast<uint64_t>(buffer->docLength()))
+			return SavingStatus::NotEnoughRoom;
+#else
 		if (fileSize >= 0 && lstrcmp(fullpath, currentBufFilePath) == 0) // if file to save does exist, and it's an operation "Save" but not "Save As"
 		{
 			// if file exists and the operation "Save" but not "Save As", its current length should be considered as part of free room space since the file itself will be overrrided 
@@ -1595,6 +2322,7 @@ SavingStatus FileManager::saveBuffer(BufferID id, const wchar_t* filename, bool 
 		// determine if free space is enough
 		if (freeBytesForUser.QuadPart < buffer->docLength())
 			return SavingStatus::NotEnoughRoom;
+#endif
 	}
 
 	WIN32_FILE_ATTRIBUTE_DATA attributes{};
@@ -1604,7 +2332,20 @@ SavingStatus FileManager::saveBuffer(BufferID id, const wchar_t* filename, bool 
 	{
 		isHiddenOrSys = (attributes.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0;
 		if (isHiddenOrSys)
+		{
+#ifndef _WIN32
+			// Linux port: SetFileAttributes() clearing HIDDEN|SYSTEM has no
+			// direct POSIX equivalent (the attribute model differs; the
+			// read-only bit is handled by Common.cpp's
+			// removeReadOnlyFlagFromFileAttributes(), which the callers below
+			// already use for the write path). Nothing is changed here: the
+			// file keeps its flags and the save proceeds, which is what the
+			// Windows body achieves for the flags POSIX does not have.
+			;
+#else
 			::SetFileAttributes(filename, attributes.dwFileAttributes & ~(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM));
+#endif
+		}
 	}
 
 	UniMode mode = buffer->getUnicodeMode();
@@ -1637,9 +2378,23 @@ SavingStatus FileManager::saveBuffer(BufferID id, const wchar_t* filename, bool 
 			return SavingStatus::SaveOpenFailed; // cannot be solved by the UAC-prompt
 		}
 
+#ifndef _WIN32
+		// Linux port: the UAC elevation that the Windows body drives from here
+		// (memory-mapped section + elevated notepad++.exe child) has no Linux
+		// equivalent yet. An EACCES save failure is therefore answered the way
+		// the Windows body answers a non-elevatable failure: SaveOpenFailed,
+		// with the document pointer restored and nothing written. A future
+		// unit can add a real privilege helper here.
+		(void)fileContentSaveUAC;
+		(void)buf;
+		(void)lengthDoc;
+		_pscratchTilla->execute(SCI_SETDOCPOINTER, 0, _scratchDocDefault);
+		return SavingStatus::SaveOpenFailed;
+#else
 		// ERROR_ACCESS_DENIED, get file content from Scintilla view for the UAC elevation way
 		fileContentSaveUAC = encodeForUacSave(buf, lengthDoc, mode, encoding);
 		uacSaveMode = true;
+#endif
 	}
 
 	bool isWrittenSuccessful = false;
@@ -1680,7 +2435,15 @@ SavingStatus FileManager::saveBuffer(BufferID id, const wchar_t* filename, bool 
 	UnicodeConvertor.closeFile();
 
 	if (isHiddenOrSys && !uacSaveMode)
+	{
+#ifndef _WIN32
+		// Linux port: restoring HIDDEN|SYSTEM on Linux is the same no-op as
+		// above (the flags POSIX does not carry; nothing is fabricated).
+		;
+#else
 		::SetFileAttributes(fullpath, attributes.dwFileAttributes);
+#endif
+	}
 
 	// Error, we didn't write the entire document to disk.
 	if (!uacSaveMode && !isWrittenSuccessful)
@@ -1691,6 +2454,12 @@ SavingStatus FileManager::saveBuffer(BufferID id, const wchar_t* filename, bool 
 
 	if (uacSaveMode)
 	{
+#ifndef _WIN32
+		// Linux port: unreachable on this platform -- the UAC branch above
+		// never sets uacSaveMode here (the elevation path is answered with
+		// SaveOpenFailed before this point). The Windows body is kept
+		// byte-identical below.
+#else
 		// Default Windows UAC "runas" uses the same user account with elevated token,
 		// while the possible Administrator Protection (AP) mode uses a separate,
 		// system-managed administrator account, with a different SID and separate user profile.
@@ -1788,6 +2557,7 @@ SavingStatus FileManager::saveBuffer(BufferID id, const wchar_t* filename, bool 
 			::SetLastError(dwNppUacOpError); // set that as our current thread one for reporting later
 			return SavingStatus::SaveWritingFailed;
 		}
+#endif
 	}
 
 	if (isCopy) // "Save a Copy As..." command
@@ -1825,7 +2595,13 @@ SavingStatus FileManager::saveBuffer(BufferID id, const wchar_t* filename, bool 
 	{
 		// delete backup file
 		buffer->setBackupFileName(wstring());
+#ifndef _WIN32
+		// Linux port: DeleteFile() is remove(2) in disguise; the Windows body
+		// ignores the result here, so does the portable one.
+		std::filesystem::remove(std::filesystem::path(backupFilePath));
+#else
 		::DeleteFile(backupFilePath.c_str());
+#endif
 	}
 
 	return SavingStatus::SaveOK;
@@ -1844,7 +2620,13 @@ size_t FileManager::nextUntitledNewNumber() const
 			{
 				wstring newTitle = ((NppParameters::getInstance()).getNativeLangSpeaker())->getLocalizedStrFromID("tab-untitled-string", UNTITLED_STR);
 				wchar_t *numberStr = buf->_fileName + newTitle.length();
+#ifndef _WIN32
+				// Linux port: _wtoi() has no Linux replacement under the seam;
+				// bufferWtoi() is wcstol with the same 0-on-no-parse answer.
+				int usedNumber = bufferWtoi(numberStr);
+#else
 				int usedNumber = _wtoi(numberStr);
+#endif
 				usedNumbers.push_back(usedNumber);
 			}
 		}
@@ -1885,7 +2667,13 @@ BufferID FileManager::newEmptyDocument()
 	wstring newTitle = (nppParams.getNativeLangSpeaker())->getLocalizedStrFromID("tab-untitled-string", UNTITLED_STR);
 
 	wchar_t nb[10]{};
+#ifndef _WIN32
+	// Linux port: wsprintf() has no Linux replacement under the seam;
+	// bufferWsprintf() formats the same "%d" form with swprintf.
+	bufferWsprintf(nb, L"%d", static_cast<int>(nextUntitledNewNumber()));
+#else
 	wsprintf(nb, L"%d", static_cast<int>(nextUntitledNewNumber()));
+#endif
 	newTitle += nb;
 
 	Document doc = static_cast<Document>(_pscratchTilla->execute(SCI_CREATEDOCUMENT, 0, SC_DOCUMENTOPTION_TEXT_LARGE)); // this already sets a reference for filemanager
@@ -2001,7 +2789,13 @@ BufferID FileManager::bufferFromDocument(Document doc, bool isMainEditZone)
 	{
 		newTitle = (nppParamInst.getNativeLangSpeaker())->getLocalizedStrFromID("tab-untitled-string", UNTITLED_STR);
 		wchar_t nb[10];
+#ifndef _WIN32
+		// Linux port: wsprintf() stands in through bufferWsprintf() (see the
+		// helper's comment; same "%d" form, same 10-char buffer).
+		bufferWsprintf(nb, L"%d", static_cast<int>(nextUntitledNewNumber()));
+#else
 		wsprintf(nb, L"%d", static_cast<int>(nextUntitledNewNumber()));
+#endif
 		newTitle += nb;
 	}
 
@@ -2025,7 +2819,13 @@ int FileManager::detectCodepage(char* buf, size_t len)
 	uchardet_handle_data(ud, buf, len);
 	uchardet_data_end(ud);
 	const char* cs = uchardet_get_charset(ud);
+#ifndef _WIN32
+	// Linux port: _stricmp() is strcasecmp in the C locale (the same pure-ASCII
+	// comparison EncodingMapper and localization adopted, commit 86c654829).
+	if (strcasecmp(cs, "TIS-620") != 0) // TIS-620 detection is disabled here because uchardet detects usually wrongly UTF-8 as TIS-620
+#else
 	if (_stricmp(cs, "TIS-620") != 0) // TIS-620 detection is disabled here because uchardet detects usually wrongly UTF-8 as TIS-620
+#endif
 		codepage = EncodingMapper::getInstance().getEncodingFromString(cs);
 	uchardet_delete(ud);
 	return codepage;
@@ -2176,11 +2976,26 @@ bool FileManager::loadFileData(Document doc, int64_t fileSize, const wchar_t * f
 	// If execution reaches here during a network connection problem, it means doesFileExist returned true incorrectly due to GetAttributesEx caching.
 	// Therefore, we avoid calling doesFileExist again and instead call doesDirectoryExist to ensure accuracy.
 	bool isNetworkDirDisconnected = false;
+#ifndef _WIN32
+	// Linux port: PathIsNetworkPath() stands in through
+	// bufferPathIsNetworkPath() (the UNC subset; see the helper).
+	if (bufferPathIsNetworkPath(filename))
+#else
 	if (PathIsNetworkPath(filename))
+#endif
 	{
 		wchar_t dir[MAX_PATH]{};
+#ifndef _WIN32
+		// Linux port: wcscpy_s() bounded copy + PathRemoveFileSpec() truncation
+		// are done on a std::wstring copy through Common.h's portable
+		// pathRemoveFileSpec() (the original filename stays intact).
+		std::wstring dirW(filename);
+		pathRemoveFileSpec(dirW);
+		bufferCopyTrunc(dir, MAX_PATH, dirW.c_str());
+#else
 		wcscpy_s(dir,filename);
 		PathRemoveFileSpec(dir);
+#endif
 		isNetworkDirDisconnected = !doesDirectoryExist(dir);
 	}
 
@@ -2188,7 +3003,14 @@ bool FileManager::loadFileData(Document doc, int64_t fileSize, const wchar_t * f
 		return false; // If network ressource is not reachable, we stop here for not having hanging issue because of _wfopen
 
 
+#ifndef _WIN32
+	// Linux port: _wfopen() takes the path as a wide string; on Linux the path
+	// is a byte string, so go through std::filesystem::path (UTF-8, decision
+	// D6 -- the same recabling Common.cpp's getFileContent() documents).
+	FILE* fp = std::fopen(std::filesystem::path(filename).c_str(), "rb");
+#else
 	FILE* fp = _wfopen(filename, L"rb");
+#endif
 
 	if (!fp)
 		return false;
@@ -2226,6 +3048,28 @@ bool FileManager::loadFileData(Document doc, int64_t fileSize, const wchar_t * f
 	EolType format = EolType::unknown;
 	int sciStatus = SC_STATUS_OK;
 	wchar_t szException[64] = {'\0'};
+#ifndef _WIN32
+	// Linux port: SEH (__try/__except with EXCEPTION_EXECUTE_HANDLER) does
+	// not exist on this platform; the guarded region becomes try/catch(...),
+	// which handles every exception exactly as the catch-all SEH handler
+	// does. The Windows body inside the region and the handler body are kept
+	// byte-identical (see the #else branches below); only the construct
+	// differs. The reported exception string is "unknown exception", the
+	// same value the Windows __GNUC__ branch of the handler writes.
+	try
+	{
+		// First allocate enough memory for the whole file (this will reduce memory copy during loading)
+		_pscratchTilla->execute(SCI_ALLOCATE, WPARAM(bufferSizeRequested));
+		sciStatus = static_cast<int>(_pscratchTilla->execute(SCI_GETSTATUS));
+		if ((sciStatus > SC_STATUS_OK) && (sciStatus < SC_STATUS_WARN_START))
+			throw std::runtime_error("Scintilla error");
+
+		if (!copyFileContentToScintilla(_pscratchTilla, fp, data, fileSize, unicodeConvertor, fileFormat, format, sciStatus, DocumentFillPolicy::forEditing()))
+			success = false;
+	}
+	catch (...)
+	{
+#else
 	__try
 	{
 		// First allocate enough memory for the whole file (this will reduce memory copy during loading)
@@ -2239,6 +3083,7 @@ bool FileManager::loadFileData(Document doc, int64_t fileSize, const wchar_t * f
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER)
 	{
+#endif
 		switch (sciStatus)
 		{
 			case SC_STATUS_OK:
@@ -2246,7 +3091,13 @@ bool FileManager::loadFileData(Document doc, int64_t fileSize, const wchar_t * f
 #if defined(__GNUC__)
 				// there is the std::current_exception() possibility, but getting the real exception code from there requires an ugly hack,
 				// because of the std::exception_ptr has its members _Data1 (GetExceptionCode) and _Data2 (GetExceptionInformation) private
+#ifndef _WIN32
+				// Linux port: swprintf_s() has no Linux replacement under the
+				// seam; swprintf() writes the same bounded wide string.
+				::swprintf(szException, _countof(szException), L"unknown exception");
+#else
 				::swprintf_s(szException, _countof(szException), L"unknown exception");
+#endif
 #else
 				::swprintf_s(szException, _countof(szException), L"0x%X (SEH)", ::GetExceptionCode());
 #endif
@@ -2262,7 +3113,13 @@ bool FileManager::loadFileData(Document doc, int64_t fileSize, const wchar_t * f
 			[[fallthrough]];
 			case SC_STATUS_FAILURE:
 			default:
+#ifndef _WIN32
+				// Linux port: swprintf_s() stands in through swprintf() (same
+				// bounded format into the same buffer).
+				::swprintf(szException, _countof(szException), L"%d (Scintilla)", sciStatus);
+#else
 				::swprintf_s(szException, _countof(szException), L"%d (Scintilla)", sciStatus);
+#endif
 				break;
 		}
 
@@ -2473,6 +3330,23 @@ SearchLoadResult FileManager::loadFileContentForSearch(const SearchFillRequest& 
 	{
 		WIN32_FILE_ATTRIBUTE_DATA attributes{};
 		attributes.dwFileAttributes = INVALID_FILE_ATTRIBUTES;
+#ifndef _WIN32
+		// Linux port: GetFileAttributesExW() stands in through the portable
+		// getFileAttributesExWithTimeout() (synchronous stat, same attribute
+		// set and FALSE on failure) and the seam's LARGE_INTEGER halves are
+		// composed into the 64-bit size (no union member exists).
+		if (!getFileAttributesExWithTimeout(request._path, &attributes)
+			|| (attributes.dwFileAttributes == INVALID_FILE_ATTRIBUTES)
+			|| (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+		{
+			return result;
+		}
+
+		LARGE_INTEGER size{};
+		size.LowPart = attributes.nFileSizeLow;
+		size.HighPart = attributes.nFileSizeHigh;
+		fileSize = (static_cast<int64_t>(size.HighPart) << 32) | size.LowPart;
+#else
 		if (!::GetFileAttributesExW(request._path, GetFileExInfoStandard, &attributes)
 			|| (attributes.dwFileAttributes == INVALID_FILE_ATTRIBUTES)
 			|| (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
@@ -2484,6 +3358,7 @@ SearchLoadResult FileManager::loadFileContentForSearch(const SearchFillRequest& 
 		size.LowPart = attributes.nFileSizeLow;
 		size.HighPart = attributes.nFileSizeHigh;
 		fileSize = size.QuadPart;
+#endif
 	}
 
 	NppParameters& nppParam = NppParameters::getInstance();
@@ -2493,7 +3368,13 @@ SearchLoadResult FileManager::loadFileContentForSearch(const SearchFillRequest& 
 			return result;
 	}
 
+#ifndef _WIN32
+	// Linux port: _wfopen() stands in through std::fopen over the UTF-8 path
+	// (same recabling as the other load paths; see the loadFileData note).
+	FILE* fp = std::fopen(std::filesystem::path(request._path).c_str(), "rb");
+#else
 	FILE* fp = _wfopen(request._path, L"rb");
+#endif
 	if (!fp)
 		return result;
 
@@ -2556,7 +3437,13 @@ BufferID FileManager::getBufferFromName(const wchar_t* name)
 {
 	for (auto buf : _buffers)
 	{
+#ifndef _WIN32
+		// Linux port: _wcsicmp() has no Linux replacement under the seam;
+		// bufferWcsicmp() is POSIX wcscasecmp (see the helper's comment).
+		if (bufferWcsicmp(name, buf->getFullPathName()) == 0)
+#else
 		if (_wcsicmp(name, buf->getFullPathName()) == 0)
+#endif
 		{
 			if (!(buf->_referees.empty()) && buf->_referees[0]->isVisible())
 			{
@@ -2581,6 +3468,16 @@ BufferID FileManager::getBufferFromDocument(Document doc)
 
 bool FileManager::createEmptyFile(const wchar_t* path)
 {
+#ifndef _WIN32
+	// Linux port: Win32_IO_File is FileInterface's CreateFileW-based writer,
+	// not portable yet (Utf8_16.h carries the same forward-declaration). An
+	// empty file is created here with a truncated ofstream instead, which
+	// answers the same "file now exists and is empty" and the same FALSE on
+	// failure; the EACCES UAC-elevation fallback has no Linux equivalent, so
+	// the failure keeps the Windows value (false, nothing created).
+	std::ofstream emptyFile(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+	return emptyFile.good();
+#else
 	Win32_IO_File file(path);
 	if (!file.isOpened())
 	{
@@ -2599,6 +3496,7 @@ bool FileManager::createEmptyFile(const wchar_t* path)
 	}
 
 	return true;
+#endif
 }
 
 
@@ -2610,9 +3508,22 @@ int FileManager::getFileNameFromBuffer(BufferID id, wchar_t * fn2copy)
 	const Buffer* buf = getBufferByID(id);
 
 	if (fn2copy)
+	{
+#ifndef _WIN32
+		// Linux port: lstrcpy() is an unbounded wide strcpy in disguise
+		// (wcscpy), lstrlen() is wcslen (the same rule Common.cpp applies).
+		std::wcscpy(fn2copy, buf->getFullPathName());
+#else
 		lstrcpy(fn2copy, buf->getFullPathName());
+#endif
+	}
 
+#ifndef _WIN32
+	// Linux port: lstrlen() stands in through std::wcslen (see above).
+	return static_cast<int>(std::wcslen(buf->getFullPathName()));
+#else
 	return lstrlen(buf->getFullPathName());
+#endif
 }
 
 

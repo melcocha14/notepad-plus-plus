@@ -30,9 +30,176 @@
 #include <Utf8_16.h>
 
 #include "Common.h"
+
+#ifdef _WIN32
 #include "Notepad_plus_msgs.h"
 #include "NppConstants.h"
 #include "Parameters.h"
+#else
+// =========================================================================
+// Linux port block -- additions only, dropped when the headers it stands in
+// for become includable under the seam (see each note below).
+//
+// Parameters.h is not compilable on Linux yet: it drags in the WinControls
+// headers (ContextMenu.h, ToolBar.h, shortcut.h, StaticDialog.h, ...), whose
+// inline bodies both use WM_*-style constants the seam deliberately leaves
+// undefined and call seam-marked Win32 functions. NppConstants.h cannot be
+// included either, because of the KNOWN LIMIT recorded in Utf8_16.h: NppConstants.h
+// and Utf8_16.h each define "enum UniMode", and Buffer.h needs Utf8_16.h for
+// the converter classes, so the enum is taken from Utf8_16.h and the few
+// constants Buffer.{h,cpp} need from NppConstants.h are declared below with
+// the same spellings and values.
+// =========================================================================
+
+// WM_USER: documented Win32 SDK value (0x0400). The seam deliberately leaves
+// the WM_* constants undefined; Notepad_plus_msgs.h builds its NPPM_* plugin
+// message ids out of WM_USER, so this one value is provided for it here.
+#ifndef WM_USER
+#define WM_USER 0x0400
+#endif
+
+#include "Notepad_plus_msgs.h" // LangType (same include the Windows build has)
+
+// Constants copied verbatim from MISC/Common/NppConstants.h (see the block
+// comment above for why it is not included here).
+inline constexpr int NPP_CP_DOS_437 = 437;
+inline constexpr int langNameLenMax = 64;
+inline constexpr const wchar_t nppLogNetworkDriveIssue[] = L"nppLogNetworkDriveIssue"; // issue xml/log file name
+
+// EolType, verbatim from MISC/Common/NppConstants.h (same reason as above).
+enum class EolType : std::uint8_t
+{
+	windows,
+	macos,
+	unix,
+
+	// special values
+	unknown, // cannot be the first value for legacy code
+	osdefault = windows,
+};
+
+// NB_LIST, verbatim from MISC/Common/NppConstants.h; used by the Lang copy below.
+#ifndef NB_LIST
+#define NB_LIST 20
+#endif
+
+// FILE_ATTRIBUTE_* bit values of the Win32 SDK. The seam leaves them undefined;
+// the portable attribute queries (Common.cpp) produce the same bits Windows
+// does, and this module's portable branches compare against them.
+#ifndef FILE_ATTRIBUTE_READONLY
+#define FILE_ATTRIBUTE_READONLY 0x00000001
+#endif
+#ifndef FILE_ATTRIBUTE_HIDDEN
+#define FILE_ATTRIBUTE_HIDDEN 0x00000002
+#endif
+#ifndef FILE_ATTRIBUTE_SYSTEM
+#define FILE_ATTRIBUTE_SYSTEM 0x00000004
+#endif
+#ifndef FILE_ATTRIBUTE_DIRECTORY
+#define FILE_ATTRIBUTE_DIRECTORY 0x00000010
+#endif
+
+// The three small value types Buffer.h stores and passes around (Position,
+// MapPosition, Lang) are defined in Parameters.h, which is not includable
+// under the seam. They are copied verbatim below (same spellings, fields and
+// values); this shadow must be dropped in favour of #include "Parameters.h"
+// once that header becomes compilable on Linux.
+
+struct Position
+{
+	intptr_t _firstVisibleLine = 0;
+	intptr_t _startPos = 0;
+	intptr_t _endPos = 0;
+	intptr_t _xOffset = 0;
+	intptr_t _selMode = 0;
+	intptr_t _scrollWidth = 1;
+	intptr_t _offset = 0;
+	intptr_t _wrapCount = 0;
+};
+
+
+struct MapPosition
+{
+private:
+	static constexpr intptr_t _maxPeekLenInKB = 512; // 512 KB
+public:
+	intptr_t _firstVisibleDisplayLine = -1;
+
+	intptr_t _firstVisibleDocLine = -1; // map
+	intptr_t _lastVisibleDocLine = -1;  // map
+	intptr_t _nbLine = -1;              // map
+	intptr_t _higherPos = -1;           // map
+	intptr_t _width = -1;
+	intptr_t _height = -1;
+	intptr_t _wrapIndentMode = -1;
+
+	intptr_t _KByteInDoc = _maxPeekLenInKB;
+
+	bool _isWrap = false;
+	bool isValid() const { return (_firstVisibleDisplayLine != -1); }
+	bool canScroll() const { return (_KByteInDoc < _maxPeekLenInKB); } // _nbCharInDoc < _maxPeekLen : Don't scroll the document for the performance issue
+	static constexpr intptr_t getMaxPeekLenInKB() { return _maxPeekLenInKB; }
+};
+
+
+struct Lang final
+{
+	LangType _langID = L_TEXT;
+	std::wstring _langName;
+	std::wstring _defaultExtList;
+	std::string _langKeyWordList[NB_LIST];
+	std::string _pCommentLineSymbol;
+	std::string _pCommentStart;
+	std::string _pCommentEnd;
+
+	int _tabSize = -1;
+	bool _isTabReplacedBySpace = false;
+	bool _isBackspaceUnindent = false;
+
+	Lang() noexcept = default;
+
+	Lang(LangType langID, const wchar_t* name, const wchar_t* extLst, const char* commentLine, const char* commentStart, const char* commentEnd, int tabInfo, bool isBackspaceUnindent) noexcept
+		: _langID(langID), _langName(name), _defaultExtList(extLst)
+		, _pCommentLineSymbol(commentLine), _pCommentStart(commentStart), _pCommentEnd(commentEnd)
+		, _isBackspaceUnindent(isBackspaceUnindent)
+	{
+		setTabInfo(tabInfo);
+	}
+
+	~Lang() = default;
+
+	void setTabInfo(int tabInfo)
+	{
+		static constexpr int MASK_ReplaceBySpc = 0x80;
+		static constexpr int MASK_TabSize = 0x7F;
+		if (tabInfo != -1 && tabInfo & MASK_TabSize)
+		{
+			_isTabReplacedBySpace = (tabInfo & MASK_ReplaceBySpc) != 0;
+			_tabSize = tabInfo & MASK_TabSize;
+		}
+	}
+};
+
+// "now" as a Win32 FILETIME, the value GetSystemTimeAsFileTime() (a marked
+// seam call) answers on Windows: 100-nanosecond intervals since 1601-01-01,
+// built here from clock_gettime(CLOCK_REALTIME).
+[[maybe_unused]] static FILETIME bufferFileTimeNow()
+{
+	struct ::timespec ts{};
+	::clock_gettime(CLOCK_REALTIME, &ts);
+
+	// 100-nanosecond intervals between 1601-01-01 and 1970-01-01.
+	static constexpr unsigned long long epochDiff = 116444736000000000ULL;
+	const unsigned long long t = epochDiff
+		+ static_cast<unsigned long long>(ts.tv_sec) * 10000000ULL
+		+ static_cast<unsigned long long>(ts.tv_nsec) / 100ULL;
+
+	FILETIME ft{};
+	ft.dwLowDateTime = static_cast<DWORD>(t & 0xFFFFFFFFu);
+	ft.dwHighDateTime = static_cast<DWORD>(t >> 32);
+	return ft;
+}
+#endif
 
 class Notepad_plus;
 class Buffer;
@@ -355,7 +522,14 @@ public:
 		if (_currentStatus == DOC_UNNAMED)
 		{
 			FILETIME now{};
+#ifdef _WIN32
 			GetSystemTimeAsFileTime(&now);
+#else
+			// Linux port: GetSystemTimeAsFileTime() has no Linux replacement
+			// under the seam; bufferFileTimeNow() above answers the same
+			// 100ns-since-1601 value from clock_gettime(CLOCK_REALTIME).
+			now = bufferFileTimeNow();
+#endif
 			_tabCreatedTimeString = getTimeString(now);
 		}
 	}
@@ -409,15 +583,32 @@ public:
 
 	void startMonitoring() {
 		_isMonitoringOn = true;
+#ifdef _WIN32
 		_eventHandle = ::CreateEvent(nullptr, TRUE, FALSE, nullptr);
+#else
+		// Linux port: CreateEvent() has no Linux replacement under the seam,
+		// and the waiter of this event (the monitoring task in Notepad_plus)
+		// is not ported yet, so there is nothing to signal. The branch keeps
+		// the Windows answer when event creation fails: a null handle, no
+		// object, and no fabricated success -- the buffer state (_isMonitoringOn)
+		// and getMonitoringEvent() report exactly that.
+		_eventHandle = nullptr;
+#endif
 	}
 
 	HANDLE getMonitoringEvent() const { return _eventHandle; }
 
 	void stopMonitoring() {
 		_isMonitoringOn = false;
+#ifdef _WIN32
 		::SetEvent(_eventHandle);
 		::CloseHandle(_eventHandle);
+#else
+		// Linux port: no kernel event object exists on this platform (see
+		// startMonitoring()), so there is nothing to signal or close -- the
+		// same end state the Windows body reaches when the handle is null:
+		// monitoring off, no object touched.
+#endif
 	}
 
 	bool isMonitoringOn() const { return _isMonitoringOn; }
