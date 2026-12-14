@@ -31,6 +31,15 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 
+#ifndef _WIN32
+// Linux port: the portable branches need <fstream> (std::ofstream in writeLog
+// and writeFileContent) and <sys/stat.h> (stat, mode bits and struct timespec
+// in getFileAttributesExWithTimeout and fileTimeToYMD).
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <fcntl.h>
+#include <fstream>
+#endif
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
@@ -49,6 +58,14 @@
 #include <vector>
 #include <array>
 
+#ifdef _WIN32
+// Windows-only headers. The headers below are not compilable under the Linux
+// seam (they drag in NppConstants.h's WM_USER, the Parameters/Buffer/WinControls
+// headers, DPIManagerV2's USER_DEFAULT_SCREEN_DPI, ...), and on Linux only the
+// Windows bodies of the functions further down use them. The portable branches
+// below need none of them: the seam, npp_unicode.h and the standard library
+// cover everything portable. See the individual #ifdef _WIN32 bodies and their
+// #else Linux branches.
 #include "Buffer.h"
 #include "CustomFileDialog.h"
 #include "FileInterface.h"
@@ -57,21 +74,150 @@
 #include "Parameters.h"
 #include "Utf8.h"
 #include "dpiManagerV2.h"
-#include "sha-256.h"
+#endif
+#include "sha-256.h" // portable (pure C, no Windows dependency)
 
 using namespace std;
 
+#ifndef _WIN32
+// ---------------------------------------------------------------------------
+// Linux port: seam completion for Common.cpp.
+//
+// What is portable and what is not:
+//   * Pure string/path/number helpers (tokenizeString, pathAppend, trim,
+//     Version parsing/comparison, the WcharMbcsConvertor converters and the
+//     codepage-normalizing string2wstring/wstring2string) compile and work
+//     as-is or through small mechanical edits (lstrlen -> wcslen).
+//   * File-attribute and file-content helpers are re-implemented on
+//     std::filesystem/POSIX (doesFileExist, getFileContent, writeLog,
+//     the read-only flag toggles, disk-space and attribute queries). Their
+//     timeout parameters are accepted but the "abort a hanging network call"
+//     guarantee is not reproducible yet: the call runs synchronously and
+//     isTimeoutReached is always reported false (the call did complete).
+//   * Everything that talks to a window, the clipboard, the shell, the
+//     registry, the certificate store or the monitor layout has no Linux
+//     replacement yet: no GTK widget, no clipboard/daemon integration, no
+//     UAC. The Windows bodies stay byte-identical inside #ifdef _WIN32 and
+//     their Linux branches answer "did not happen / not confirmed": stubs
+//     return the failure value the Windows code produces on failure (an
+//     empty folder selection, a null tooltip, a false clipboard write, a
+//     CLR_INVALID background color, ...), never a fabricated success.
+// ---------------------------------------------------------------------------
+
+// Win32 values the portable branches return or compare against. The seam
+// deliberately leaves Win32 constants undefined so that their use stays a
+// coupling signal; these are the few values the *portable* code needs, with
+// their SDK values, so that callers comparing return codes keep working.
+// Keep in sync when the seam starts to define them.
+namespace
+{
+	constexpr DWORD INVALID_FILE_ATTRIBUTES_VALUE = 0xFFFFFFFFu; // SDK INVALID_FILE_ATTRIBUTES
+	constexpr DWORD FILE_ATTRIBUTE_READONLY_VALUE = 0x1u;        // SDK FILE_ATTRIBUTE_READONLY
+	constexpr DWORD FILE_ATTRIBUTE_DIRECTORY_VALUE = 0x10u;      // SDK FILE_ATTRIBUTE_DIRECTORY
+	constexpr DWORD FILE_ATTRIBUTE_NORMAL_VALUE = 0x80u;         // SDK FILE_ATTRIBUTE_NORMAL
+	constexpr DWORD ERROR_SUCCESS_VALUE = 0u;                    // SDK ERROR_SUCCESS
+	constexpr DWORD ERROR_FILE_NOT_FOUND_VALUE = 2u;             // SDK ERROR_FILE_NOT_FOUND
+	constexpr DWORD ERROR_ACCESS_DENIED_VALUE = 5u;              // SDK ERROR_ACCESS_DENIED
+	constexpr DWORD ERROR_CANCELLED_VALUE = 1223u;               // SDK ERROR_CANCELLED (declined UAC prompt)
+	constexpr DWORD ERROR_INVALID_PARAMETER_VALUE = 87u;         // SDK ERROR_INVALID_PARAMETER
+	constexpr HRESULT E_FAIL_VALUE = static_cast<HRESULT>(0x80004005); // SDK E_FAIL
+	constexpr COLORREF CLR_INVALID_VALUE = static_cast<COLORREF>(0xFFFFFFFFu); // SDK CLR_INVALID
+
+	// SDK EXCEPTION_* values: filter() is a pure function of its arguments and
+	// keeps the Windows decision table; nobody invokes it without SEH.
+	constexpr unsigned int EXCEPTION_ACCESS_VIOLATION_VALUE = 0xC0000005;
+	constexpr int EXCEPTION_EXECUTE_HANDLER_VALUE = 1;
+	constexpr int EXCEPTION_CONTINUE_SEARCH_VALUE = 0;
+
+	// Case-insensitive wildcard matcher reproducing the PathMatchSpec subset the
+	// callers use: '*' (crosses path separators) and '?', case-insensitive, and
+	// the DOS special case "*.*" which matches every file name, extension or not.
+	bool wildcardMatchSpec(const wchar_t* spec, const wchar_t* text)
+	{
+		const wchar_t* star = nullptr;
+		const wchar_t* starText = nullptr;
+		const wchar_t* s = spec;
+		const wchar_t* t = text;
+
+		while (*t != L'\0')
+		{
+			if (*s == L'?')
+			{
+				++s;
+				++t;
+			}
+			else if (*s == L'*')
+			{
+				star = s++;
+				starText = t;
+			}
+			else if (std::towlower(*s) == std::towlower(*t))
+			{
+				++s;
+				++t;
+			}
+			else if (star)
+			{
+				s = star + 1;
+				t = ++starText;
+			}
+			else
+			{
+				return false;
+			}
+		}
+
+		while (*s == L'*')
+			++s;
+		return *s == L'\0';
+	}
+
+	// PathMatchSpec on a semicolon-separated list matches any of the specs, and
+	// "*.*" matches everything.
+	bool pathMatchSpecPort(const wchar_t* fileName, const wchar_t* spec)
+	{
+		const wchar_t* begin = spec;
+		for (;;)
+		{
+			const wchar_t* sep = std::wcschr(begin, L';');
+			const size_t len = sep ? static_cast<size_t>(sep - begin) : std::wcslen(begin);
+			if (len > 0)
+			{
+				std::wstring one(begin, len);
+				if (one == L"*.*" || wildcardMatchSpec(one.c_str(), fileName))
+					return true;
+			}
+			if (!sep)
+				return false;
+			begin = sep + 1;
+		}
+	}
+}
+#endif
+
 void printInt(int int2print)
 {
+#ifndef _WIN32
+	// Linux port: would print the number into a message box; no GUI exists
+	// yet, so there is nowhere to print it and the debug aid does nothing.
+	(void)int2print;
+#else
 	wchar_t str[32];
 	wsprintf(str, L"%d", int2print);
 	::MessageBox(NULL, str, L"", MB_OK);
+#endif
 }
 
 
 void printStr(const wchar_t *str2print)
 {
+#ifndef _WIN32
+	// Linux port: would print the string into a message box; no GUI exists
+	// yet, so there is nowhere to print it and the debug aid does nothing.
+	(void)str2print;
+#else
 	::MessageBox(NULL, str2print, L"", MB_OK);
+#endif
 }
 
 wstring commafyInt(size_t n)
@@ -94,7 +240,14 @@ std::string getFileContent(const wchar_t* file2read, bool* pbFailed)
 		return "";
 	}
 
+#ifndef _WIN32
+	// Linux port: _wfopen takes the path as a wide string; on Linux the path
+	// is a byte string, so go through std::filesystem::path (UTF-8, decision
+	// D6). The read loop below is shared.
+	FILE* fp = std::fopen(std::filesystem::path(file2read).c_str(), "rb");
+#else
 	FILE* fp = _wfopen(file2read, L"rb");
+#endif
 	if (!fp)
 	{
 		if (pbFailed)
@@ -119,8 +272,14 @@ std::string getFileContent(const wchar_t* file2read, bool* pbFailed)
 		if (pbFailed)
 			*pbFailed = true;
 		std::string().swap(wholeFileContent); // to immediately release all the allocated memory
+#ifndef _WIN32
+		// Linux port: the Windows body reports the allocation failure in a
+		// message box here; no dialog service exists yet, so the failure is
+		// reported only through *pbFailed.
+#else
 		::MessageBoxW(NULL, L"std::bad_alloc exception caught!\n\nProbably not enough contiguous memory to complete the operation.",
 			L"Notepad++ - getFileContent", MB_OK | MB_ICONWARNING | MB_APPLMODAL);
+#endif
 	}
 	catch (...)
 	{
@@ -133,8 +292,16 @@ std::string getFileContent(const wchar_t* file2read, bool* pbFailed)
 	return wholeFileContent;
 }
 
-static char getDriveLetter()
+// Linux port: on Windows only the #else body of relativeFilePathToFullFilePath()
+// calls this helper; [[maybe_unused]] keeps the Linux build warning-free there.
+[[maybe_unused]] static char getDriveLetter()
 {
+#ifndef _WIN32
+	// Linux port: drive letters are a Windows/DOS concept; there is no
+	// current-directory drive to return. The only caller (the Windows body of
+	// relativeFilePathToFullFilePath) never reaches this on Linux.
+	return '\0';
+#else
 	char drive = '\0';
 	wchar_t current[MAX_PATH];
 
@@ -144,11 +311,22 @@ static char getDriveLetter()
 		drive = 'A' + static_cast<char>(driveNbr);
 
 	return drive;
+#endif
 }
 
 
 wstring relativeFilePathToFullFilePath(const wchar_t *relativeFilePath)
 {
+#ifndef _WIN32
+	// Linux port: GetFullPathName() resolves a relative path against the
+	// current working directory; std::filesystem::absolute() does the same.
+	// The Windows drive-letter special cases below ("\foo" -> "C:\foo", via
+	// getDriveLetter()) have no meaning on Linux and are skipped.
+	std::filesystem::path p(relativeFilePath);
+	if (p.is_relative())
+		return std::filesystem::absolute(p).wstring();
+	return std::wstring(relativeFilePath);
+#else
 	wstring fullFilePathName;
 	BOOL isRelative = ::PathIsRelative(relativeFilePath);
 
@@ -170,30 +348,85 @@ wstring relativeFilePathToFullFilePath(const wchar_t *relativeFilePath)
 	}
 
 	return fullFilePathName;
+#endif
 }
 
 
 void writeFileContent(const wchar_t *file2write, const char *content2write)
 {
+#ifndef _WIN32
+	// Linux port: Win32_IO_File opens with CREATE_ALWAYS | GENERIC_WRITE
+	// (see FileInterface.cpp); std::ofstream with trunc has the same visible
+	// effect of replacing the file. Nothing is written when the file cannot
+	// be opened, like on Windows; the error itself is not reported here.
+	std::ofstream out(std::filesystem::path(file2write), std::ios_base::out | std::ios_base::binary | std::ios_base::trunc);
+	if (out.is_open())
+		out << content2write;
+#else
 	Win32_IO_File file(file2write);
 
 	if (file.isOpened())
 		file.writeStr(content2write);
+#endif
 }
 
 DWORD writeFileContentEx(const wchar_t* file2write, const char* content2write, size_t length)
 {
+#ifndef _WIN32
+	// Linux port: same replacement as writeFileContent() above, plus the
+	// error code Win32_IO_File::getLastErrorCode() would carry. POSIX errno
+	// values flow out instead of Win32 error codes; 0 (ERROR_SUCCESS) means
+	// success, so a caller's "!= ERROR_SUCCESS" check stays correct.
+	std::ofstream out(std::filesystem::path(file2write), std::ios_base::out | std::ios_base::binary | std::ios_base::trunc);
+	if (out.is_open())
+	{
+		out.write(content2write, length);
+		return out.good() ? ERROR_SUCCESS_VALUE : ERROR_ACCESS_DENIED_VALUE;
+	}
+	return ERROR_ACCESS_DENIED_VALUE;
+#else
 	Win32_IO_File file(file2write);
 
 	if (file.isOpened())
 		file.writeStr(content2write, length);
 
 	return file.getLastErrorCode();
+#endif
 }
 
 
 void writeLog(const wchar_t* logFileName, const char* log2write)
 {
+#ifndef _WIN32
+	// Linux port: CreateFileW(OPEN_ALWAYS) + SetFilePointerEx(FILE_END) is
+	// append mode; std::ofstream with app has the same visible effect and
+	// silently writes nothing when the file cannot be opened, like Windows.
+	std::ofstream logFile(std::filesystem::path(logFileName), std::ios_base::out | std::ios_base::app | std::ios_base::binary);
+	if (!logFile.is_open())
+		return;
+
+	// GetLocalTime equivalent: the local wall-clock time into a SYSTEMTIME.
+	SYSTEMTIME currentTime = {};
+	{
+		std::time_t now = std::time(nullptr);
+		std::tm tmNow{};
+		localtime_r(&now, &tmNow);
+		currentTime.wYear = static_cast<WORD>(tmNow.tm_year + 1900);
+		currentTime.wMonth = static_cast<WORD>(tmNow.tm_mon + 1);
+		currentTime.wDay = static_cast<WORD>(tmNow.tm_mday);
+		currentTime.wDayOfWeek = static_cast<WORD>(tmNow.tm_wday);
+		currentTime.wHour = static_cast<WORD>(tmNow.tm_hour);
+		currentTime.wMinute = static_cast<WORD>(tmNow.tm_min);
+		currentTime.wSecond = static_cast<WORD>(tmNow.tm_sec);
+	}
+	wstring dateTimeStrW = getDateTimeStrFrom(L"yyyy-MM-dd HH:mm:ss", currentTime);
+	string log2writeStr = wstring2string(dateTimeStrW, CP_UTF8);
+	log2writeStr += "  ";
+	log2writeStr += log2write;
+	log2writeStr += "\n";
+
+	logFile << log2writeStr;
+#else
 	const DWORD accessParam{ GENERIC_READ | GENERIC_WRITE };
 	const DWORD shareParam{ FILE_SHARE_READ | FILE_SHARE_WRITE };
 	const DWORD dispParam{ OPEN_ALWAYS }; // Open existing file for writing without destroying it or create new
@@ -220,16 +453,39 @@ void writeLog(const wchar_t* logFileName, const char* log2write)
 		::FlushFileBuffers(hFile);
 		::CloseHandle(hFile);
 	}
+#endif
 }
 
 void writeLog(const wchar_t* logFileName, const wchar_t* log2write)
 {
+#ifndef _WIN32
+	// Linux port: the Windows body converts the wide text with CP_ACP, the
+	// system ANSI code page. Linux has no ANSI code page; the port is UTF-8
+	// end to end (decision D6), so the conversion goes through the default
+	// (UTF-8) code page of wstring2string().
+	string log2WriteA = wstring2string(log2write, CP_UTF8);
+	return writeLog(logFileName, log2WriteA.c_str());
+#else
 	string log2WriteA = wstring2string(log2write, CP_ACP);
 	return writeLog(logFileName, log2WriteA.c_str());
+#endif
 }
 
 wstring folderBrowser(HWND parent, const wstring & title, int outputCtrlID, const wchar_t *defaultStr)
 {
+#ifndef _WIN32
+	// Linux port: would read the current folder from the edit control
+	// (GetDlgItemText), open the custom folder-picker dialog parented to
+	// `parent` (CustomFileDialog::pickFolder) and write the picked folder
+	// back to the control (SetDlgItemText). No dialog exists yet, so the
+	// dialog is never shown; an empty wstring is what the Windows dialog
+	// returns when the user cancels, which is the honest "nothing picked".
+	(void)parent;
+	(void)title;
+	(void)outputCtrlID;
+	(void)defaultStr;
+	return wstring();
+#else
 	wstring folderName;
 	CustomFileDialog dlg(parent);
 	dlg.setTitle(title.c_str());
@@ -252,17 +508,34 @@ wstring folderBrowser(HWND parent, const wstring & title, int outputCtrlID, cons
 			::SetDlgItemText(parent, outputCtrlID, folderName.c_str());
 	}
 	return folderName;
+#endif
 }
 
 
 wstring getFolderName(HWND parent, const wchar_t *defaultDir)
 {
+#ifndef _WIN32
+	// Linux port: would open the folder-picker dialog (see folderBrowser()
+	// above); no dialog exists yet, so nothing is picked.
+	(void)parent;
+	(void)defaultDir;
+	return wstring();
+#else
 	return folderBrowser(parent, L"Select a folder", 0, defaultDir);
+#endif
 }
 
 
 void ClientRectToScreenRect(HWND hWnd, RECT* rect)
 {
+#ifndef _WIN32
+	// Linux port: would map the client-area rectangle to screen coordinates
+	// through ClientToScreen. There is no window and no coordinate mapping
+	// yet; the rectangle is left untouched rather than translated with
+	// invented coordinates.
+	(void)hWnd;
+	(void)rect;
+#else
 	POINT		pt{};
 
 	pt.x		 = rect->left;
@@ -276,6 +549,7 @@ void ClientRectToScreenRect(HWND hWnd, RECT* rect)
 	::ClientToScreen( hWnd, &pt );
 	rect->right  = pt.x;
 	rect->bottom = pt.y;
+#endif
 }
 
 
@@ -304,6 +578,13 @@ std::vector<wstring> tokenizeString(const wstring & tokenString, const char deli
 
 void ScreenRectToClientRect(HWND hWnd, RECT* rect)
 {
+#ifndef _WIN32
+	// Linux port: would map the screen rectangle to client coordinates
+	// through ScreenToClient; no window exists yet, see
+	// ClientRectToScreenRect() above.
+	(void)hWnd;
+	(void)rect;
+#else
 	POINT		pt{};
 
 	pt.x		 = rect->left;
@@ -317,14 +598,25 @@ void ScreenRectToClientRect(HWND hWnd, RECT* rect)
 	::ScreenToClient( hWnd, &pt );
 	rect->right  = pt.x;
 	rect->bottom = pt.y;
+#endif
 }
 
 
 int filter(unsigned int code, struct _EXCEPTION_POINTERS *)
 {
+#ifndef _WIN32
+	// Linux port: this is the structured-exception filter used by __except on
+	// Windows. SEH does not exist on Linux, so nothing invokes it here; the
+	// decision table below is the Windows one, expressed with the SDK values
+	// (access violation -> handle, anything else -> keep searching).
+	if (code == EXCEPTION_ACCESS_VIOLATION_VALUE)
+		return EXCEPTION_EXECUTE_HANDLER_VALUE;
+	return EXCEPTION_CONTINUE_SEARCH_VALUE;
+#else
     if (code == EXCEPTION_ACCESS_VIOLATION)
         return EXCEPTION_EXECUTE_HANDLER;
     return EXCEPTION_CONTINUE_SEARCH;
+#endif
 }
 
 
@@ -349,7 +641,13 @@ bool isInList(const wchar_t* token, const wchar_t* list)
 				word[j] = '\0';
 				j = 0;
 
+#ifndef _WIN32
+				// Linux port: _wcsicmp() with the current C locale's case
+				// folding (POSIX wcscasecmp) instead of the Win32 one.
+				if (::wcscasecmp(token, word) == 0)
+#else
 				if (!::_wcsicmp(token, word))
+#endif
 					return true;
 			}
 		}
@@ -371,7 +669,13 @@ wstring purgeMenuItemString(const wchar_t * menuItemStr, bool keepAmpersand)
 	static constexpr size_t cleanedNameLen = 64;
 	wchar_t cleanedName[cleanedNameLen] = L"";
 	size_t j = 0;
+#ifndef _WIN32
+	// Linux port: lstrlenW is strlenW in disguise; std::wcslen is the same
+	// for a NUL-terminated wide string.
+	size_t menuNameLen = std::wcslen(menuItemStr);
+#else
 	size_t menuNameLen = lstrlen(menuItemStr);
+#endif
 	if (menuNameLen >= cleanedNameLen)
 		menuNameLen = cleanedNameLen - 1;
 
@@ -974,9 +1278,50 @@ wstring BuildMenuFileName(int filenameLen, unsigned int pos, const wstring &file
 	if (filenameLen > 0)
 	{
 		std::vector<wchar_t> vt(filenameLen + 1);
+#ifndef _WIN32
+		// Linux port: PathCompactPathEx() truncates the path to fit cch
+		// characters (including the terminator) by replacing the middle with
+		// "..."; the visible contract is reproduced below (fit within cch
+		// chars, ellipsis in the middle, NUL-terminated). The exact
+		// per-component algorithm of shlwapi is not reproduced.
+		{
+			const wchar_t* src = filename.c_str();
+			const size_t cch = static_cast<size_t>(filenameLen) + 1;
+			const size_t srcLen = std::wcslen(src);
+			if (srcLen < cch)
+			{
+				std::wcsncpy(vt.data(), src, cch);
+				if (srcLen < cch)
+					vt[srcLen] = L'\0';
+			}
+			else if (cch <= 4)
+			{
+				// Not enough room for a useful prefix; Windows fills the
+				// buffer with ellipsis up to the size available.
+				const size_t dots = (cch == 0) ? 0 : cch - 1;
+				for (size_t i = 0; i < dots; ++i)
+					vt[i] = L'.';
+				vt[dots] = L'\0';
+			}
+			else
+			{
+				const size_t keep = cch - 1 - 3; // chars besides the ellipsis
+				const size_t front = (keep + 1) / 2;
+				const size_t back = keep - front;
+				std::wcsncpy(vt.data(), src, front);
+				vt[front + 0] = L'.';
+				vt[front + 1] = L'.';
+				vt[front + 2] = L'.';
+				std::wcsncpy(vt.data() + front + 3, src + srcLen - back, back);
+				vt[cch - 1] = L'\0';
+			}
+		}
+		strTemp.append(convertFileName(vt.begin(), vt.begin() + std::wcslen(vt.data())));
+#else
 		// W removed from PathCompactPathExW due to compiler errors for ANSI version.
 		PathCompactPathEx(&vt[0], filename.c_str(), filenameLen + 1, 0);
 		strTemp.append(convertFileName(vt.begin(), vt.begin() + lstrlen(&vt[0])));
+#endif
 	}
 	else
 	{
@@ -984,7 +1329,14 @@ wstring BuildMenuFileName(int filenameLen, unsigned int pos, const wstring &file
 		wstring::const_iterator it = filename.begin();
 
 		if (filenameLen == 0)
+#ifndef _WIN32
+			// Linux port: PathFindFileName() skips past the last path
+			// separator; both separators are accepted here because the port
+			// may still carry Windows-style paths in configuration data.
+			it += filename.find_last_of(L"\\/") == wstring::npos ? 0 : filename.find_last_of(L"\\/") + 1;
+#else
 			it += PathFindFileName(filename.c_str()) - filename.c_str();
+#endif
 
 		// MAX_PATH is still here to keep old trimming behaviour.
 		if (filename.end() - it < MAX_PATH)
@@ -1064,6 +1416,14 @@ wstring pathAppend(wstring& strDest, const wstring& str2append)
 
 COLORREF getCtrlBgColor(HWND hWnd)
 {
+#ifndef _WIN32
+	// Linux port: would render the window's background into a memory bitmap
+	// (WM_ERASEBKGND) and sample the pixel at (2, 2). No widget exists yet,
+	// so the color cannot be determined; CLR_INVALID is what the Windows
+	// body returns when the window/bitmap cannot be used.
+	(void)hWnd;
+	return CLR_INVALID_VALUE;
+#else
 	COLORREF crRet = CLR_INVALID;
 	if (hWnd && IsWindow(hWnd))
 	{
@@ -1098,6 +1458,7 @@ COLORREF getCtrlBgColor(HWND hWnd)
 		}
 	}
 	return crRet;
+#endif
 }
 
 
@@ -1208,6 +1569,25 @@ wstring stringTakeWhileAdmissable(const wstring& input, const wstring& admissabl
 
 double stodLocale(const wstring& str, [[maybe_unused]] _locale_t loc, size_t* idx)
 {
+#ifndef _WIN32
+	// Linux port: the Windows body parses with the passed _locale_t's numeric
+	// rules (Sorters.h builds an en-US locale for it). Linux has no
+	// _wcstod_l; the C locale's rules ('.' as the decimal point) are used.
+	// Documented divergence until the locale seam exists -- the callers that
+	// pass a real Windows _locale_t cannot pass one on Linux anyway.
+	(void)loc;
+	const wchar_t* ptr = str.c_str();
+	errno = 0;
+	wchar_t* eptr = nullptr;
+	double ans = std::wcstod(ptr, &eptr);
+	if (ptr == eptr)
+		throw std::invalid_argument("invalid stod argument");
+	if (errno == ERANGE)
+		throw std::out_of_range("stod argument out of range");
+	if (idx != NULL)
+		*idx = static_cast<size_t>(eptr - ptr);
+	return ans;
+#else
 	// Copied from the std::stod implementation but uses _wcstod_l instead of wcstod.
 	const wchar_t* ptr = str.c_str();
 	errno = 0;
@@ -1224,6 +1604,7 @@ double stodLocale(const wstring& str, [[maybe_unused]] _locale_t loc, size_t* id
 	if (idx != NULL)
 		*idx = static_cast<size_t>(eptr - ptr);
 	return ans;
+#endif
 }
 
 const std::locale& getSysLocale()
@@ -1243,6 +1624,15 @@ const std::locale& getSysLocale()
 
 bool str2Clipboard(const wstring &str2cpy, HWND hwnd)
 {
+#ifndef _WIN32
+	// Linux port: would place the text on the system clipboard as
+	// CF_UNICODETEXT (GlobalAlloc/OpenClipboard/SetClipboardData/CloseClipboard).
+	// No clipboard integration exists yet, so the copy did not happen and the
+	// answer is the Windows one when any of those calls fails: false.
+	(void)str2cpy;
+	(void)hwnd;
+	return false;
+#else
 	size_t len2Allocate = (str2cpy.size() + 1) * sizeof(wchar_t);
 	HGLOBAL hglbCopy = ::GlobalAlloc(GMEM_MOVEABLE, len2Allocate);
 	if (hglbCopy == NULL)
@@ -1288,11 +1678,19 @@ bool str2Clipboard(const wstring &str2cpy, HWND hwnd)
 		return false;
 	}
 	return true;
+#endif
 }
 
 std::wstring strFromClipboard()
 {
 	std::wstring clipboardText;
+#ifndef _WIN32
+	// Linux port: would read the system clipboard (CF_UNICODETEXT). No
+	// clipboard integration exists yet, so there is nothing to return -- the
+	// same empty result the Windows body produces when the clipboard holds
+	// no text. The EOL-trimming code below is shared and runs on whatever
+	// this returns.
+#else
 	if (::OpenClipboard(NULL))
 	{
 		if (::IsClipboardFormatAvailable(CF_UNICODETEXT))
@@ -1310,6 +1708,7 @@ std::wstring strFromClipboard()
 		}
 		::CloseClipboard();
 	}
+#endif
 
 	// trim the EOL at the end of string if any
 	// 1: X, \r, \n  => don't change
@@ -1355,6 +1754,16 @@ std::wstring strFromClipboard()
 
 bool buf2Clipboard(const std::vector<Buffer*>& buffers, bool isFullPath, HWND hwnd)
 {
+#ifndef _WIN32
+	// Linux port: would copy the open file names (Buffer::getFileName() /
+	// getFullPathName()) to the clipboard, separated by CRLF. Neither the
+	// clipboard (see str2Clipboard()) nor the Buffer class is adopted yet, so
+	// the copy did not happen: false.
+	(void)buffers;
+	(void)isFullPath;
+	(void)hwnd;
+	return false;
+#else
 	const wstring crlf = L"\r\n";
 	wstring selection;
 	for (auto&& buf : buffers)
@@ -1373,10 +1782,31 @@ bool buf2Clipboard(const std::vector<Buffer*>& buffers, bool isFullPath, HWND hw
 	if (!selection.empty())
 		return str2Clipboard(selection, hwnd);
 	return false;
+#endif
 }
 
 bool matchInList(const wchar_t *fileName, const std::vector<wstring> & patterns)
 {
+#ifndef _WIN32
+	// Linux port: the PathMatchSpec subset the callers use is reproduced by
+	// pathMatchSpecPort() above ('*'/'?', case-insensitive, ';'-separated
+	// lists, the DOS special case "*.*").
+	bool is_matched = false;
+	for (size_t i = 0, len = patterns.size(); i < len; ++i)
+	{
+		if (patterns[i].length() > 1 && patterns[i][0] == '!')
+		{
+			if (pathMatchSpecPort(fileName, patterns[i].c_str() + 1))
+				return false;
+
+			continue;
+		}
+
+		if (pathMatchSpecPort(fileName, patterns[i].c_str()))
+			is_matched = true;
+	}
+	return is_matched;
+#else
 	bool is_matched = false;
 	for (size_t i = 0, len = patterns.size(); i < len; ++i)
 	{
@@ -1392,6 +1822,7 @@ bool matchInList(const wchar_t *fileName, const std::vector<wstring> & patterns)
 			is_matched = true;
 	}
 	return is_matched;
+#endif
 }
 
 bool matchInExcludeDirList(const wchar_t* dirName, const std::vector<wstring>& patterns, size_t level)
@@ -1402,13 +1833,21 @@ bool matchInExcludeDirList(const wchar_t* dirName, const std::vector<wstring>& p
 
 		if (patterLen > 3 && patterns[i][0] == '!' && patterns[i][1] == '+' && patterns[i][2] == '\\') // check for !+\folderPattern: for all levels - search this pattern recursively
 		{
+#ifndef _WIN32
+			if (pathMatchSpecPort(dirName, patterns[i].c_str() + 3))
+#else
 			if (PathMatchSpec(dirName, patterns[i].c_str() + 3))
+#endif
 				return true;
 		}
 		else if (patterLen > 2 && patterns[i][0] == '!' && patterns[i][1] == '\\') // check for !\folderPattern: exclusive pattern for only the 1st level
 		{
 			if (level == 1)
+#ifndef _WIN32
+				if (pathMatchSpecPort(dirName, patterns[i].c_str() + 2))
+#else
 				if (PathMatchSpec(dirName, patterns[i].c_str() + 2))
+#endif
 					return true;
 		}
 	}
@@ -1431,6 +1870,24 @@ bool allPatternsAreExclusion(const std::vector<wstring>& patterns)
 
 wstring GetLastErrorAsString(DWORD errorCode)
 {
+#ifndef _WIN32
+	// Linux port: would ask the system for the text of the Win32 error code
+	// (FormatMessageW). No mapping of Win32 error codes exists on Linux, so
+	// the numeric fallback below is used -- the exact string the Windows body
+	// builds when FormatMessageW fails, so callers always get something
+	// meaningful rather than a fabricated system message. An empty string
+	// still means "no error recorded" (the errorCode == 0 contract, which
+	// on Windows also consults GetLastError; there is no thread-error state
+	// to consult here).
+	wstring errorMsg(L"");
+	if (errorCode == 0)
+		return errorMsg; // No error message has been recorded
+
+	errorMsg += L"(Error code: ";
+	errorMsg += std::to_wstring(errorCode);
+	errorMsg += L")\r\n";
+	return errorMsg;
+#else
 	wstring errorMsg(L"");
 	// Get the error message, if any.
 	// If both error codes (passed error n GetLastError) are 0, then return empty
@@ -1456,8 +1913,12 @@ wstring GetLastErrorAsString(DWORD errorCode)
 	}
 
 	return errorMsg;
+#endif
 }
 
+#ifdef _WIN32
+// Windows-only helpers of createToolTip() below; there is no tooltip widget
+// on Linux, so nothing portable needs them.
 static bool isHelpTipStaticTextCtrl(HWND hWnd)
 {
 	static constexpr int strLen = 8; // 8 is enough, WC_STATIC length is 7
@@ -1519,9 +1980,23 @@ static LRESULT CALLBACK helpTipStaticTextCtrlParentClickProc(
 
 	return ::DefSubclassProc(hwnd, Message, wParam, lParam);
 }
+#endif // _WIN32
 
 HWND createToolTip(int toolID, HWND hDlg, HINSTANCE hInst, wchar_t* pszText, bool isRTL)
 {
+#ifndef _WIN32
+	// Linux port: would create the tooltip window (CreateWindowEx with
+	// TOOLTIPS_CLASS), attach the tool via TTM_ADDTOOL, and on Linux also
+	// subclass the parent for the click-to-show behavior. No tooltip widget
+	// exists yet; the Windows body returns NULL when creation fails, and
+	// that is the answer here too.
+	(void)toolID;
+	(void)hDlg;
+	(void)hInst;
+	(void)pszText;
+	(void)isRTL;
+	return nullptr;
+#else
 	if (!toolID || !hDlg || !pszText)
 	{
 		return NULL;
@@ -1582,10 +2057,21 @@ HWND createToolTip(int toolID, HWND hDlg, HINSTANCE hInst, wchar_t* pszText, boo
 	}
 
 	return hwndTip;
+#endif
 }
 
 HWND createToolTipRect(int toolID, HWND hWnd, HINSTANCE hInst, wchar_t* pszText, const RECT rc)
 {
+#ifndef _WIN32
+	// Linux port: would create the rectangle-anchored tooltip window; no
+	// tooltip widget exists yet (see createToolTip() above).
+	(void)toolID;
+	(void)hWnd;
+	(void)hInst;
+	(void)pszText;
+	(void)rc;
+	return nullptr;
+#else
 	if (!toolID || !hWnd || !pszText)
 	{
 		return NULL;
@@ -1625,10 +2111,22 @@ HWND createToolTipRect(int toolID, HWND hWnd, HINSTANCE hInst, wchar_t* pszText,
 	::SendMessage(hwndTip, TTM_SETDELAYTIME, TTDT_INITIAL, MAKELPARAM(100, 0));
 
 	return hwndTip;
+#endif
 }
 
 bool isCertificateValidated(const wstring & fullFilePath, const wstring & subjectName2check)
 {
+#ifndef _WIN32
+	// Linux port: would verify the Authenticode signature of the file
+	// (CryptQueryObject/CryptMsgGetParam/CertFindCertificateInStore) against
+	// `subjectName2check`. There is no Authenticode, no certificate store and
+	// no WinVerifyTrust on Linux; the Windows body returns false when any
+	// verification step fails, and "not validated" is what the callers must
+	// assume here too.
+	(void)fullFilePath;
+	(void)subjectName2check;
+	return false;
+#else
 	bool isOK = false;
 	HCERTSTORE hStore = NULL;
 	HCRYPTMSG hMsg = NULL;
@@ -1755,10 +2253,20 @@ bool isCertificateValidated(const wstring & fullFilePath, const wstring & subjec
 	if (szName != NULL) LocalFree(szName);
 
 	return isOK;
+#endif
 }
 
 bool isAssoCommandExisting(LPCWSTR FullPathName)
 {
+#ifndef _WIN32
+	// Linux port: would query the registry association for the file's
+	// extension (AssocQueryString with ASSOCSTR_COMMAND) and check that the
+	// command is not notepad++.exe itself. There is no association registry
+	// on Linux; the Windows body returns false when the association query
+	// fails, and "no association exists" is the honest answer here.
+	(void)FullPathName;
+	return false;
+#else
 	bool isAssoCmdExist = false;
 
 	bool isFileExisting = doesFileExist(FullPathName);
@@ -1779,10 +2287,21 @@ bool isAssoCommandExisting(LPCWSTR FullPathName)
 
 	}
 	return isAssoCmdExist;
+#endif
 }
 
 bool deleteFileOrFolder(const wstring& f2delete)
 {
+#ifndef _WIN32
+	// Linux port: would delete the file/folder through SHFileOperation with
+	// FOF_ALLOWUNDO, i.e. move it to the Recycle Bin with no confirmation. A
+	// permanent std::filesystem::remove_all() would change the semantics
+	// (no undo) and report success where Windows would have used the trash,
+	// so the deletion is not performed and "did not happen" (false) is
+	// returned until a trash implementation exists.
+	(void)f2delete;
+	return false;
+#else
 	auto len = f2delete.length();
 	auto actionFolder = std::make_unique<wchar_t[]>(len + 2);
 	::wcscpy_s(actionFolder.get(), len + 2, f2delete.c_str());
@@ -1802,11 +2321,34 @@ bool deleteFileOrFolder(const wstring& f2delete)
 	int res = SHFileOperation(&fileOpStruct);
 
 	return (res == 0);
+#endif
 }
 
 // Get a vector of full file paths in a given folder. File extension type filter should be *.*, *.xml, *.dll... according to the type of file you want to get.  
 void getFilesInFolder(std::vector<wstring>& files, const wstring& extTypeFilter, const wstring& inFolder)
 {
+#ifndef _WIN32
+	// Linux port: FindFirstFile/FindNextFile over "<inFolder>\\<extTypeFilter>"
+	// becomes std::filesystem::directory_iterator plus the PathMatchSpec
+	// subset matcher (pathMatchSpecPort) on the file name. The filter is
+	// matched against the entry's file name, like the Windows mask does; the
+	// full path is composed with the module's own pathAppend(), so the
+	// composition is unchanged.
+	std::error_code ec;
+	for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path(inFolder), ec))
+	{
+		if (!entry.is_directory(ec))
+		{
+			const std::wstring entryName = entry.path().filename().wstring();
+			if (pathMatchSpecPort(entryName.c_str(), extTypeFilter.c_str()))
+			{
+				wstring foundFullPath = inFolder;
+				pathAppend(foundFullPath, entryName);
+				files.push_back(foundFullPath);
+			}
+		}
+	}
+#else
 	std::wstring filterPath = inFolder;
 	pathAppend(filterPath, extTypeFilter);
 
@@ -1825,6 +2367,7 @@ void getFilesInFolder(std::vector<wstring>& files, const wstring& extTypeFilter,
 		} while (::FindNextFile(hFindFile, &foundData));
 		::FindClose(hFindFile);
 	}
+#endif
 }
 
 // remove any leading or trailing spaces from str
@@ -1873,6 +2416,16 @@ namespace
 	// This string may be empty or customized.
 	wstring getMiddayString(const wchar_t* localeName, const SYSTEMTIME& st)
 	{
+#ifndef _WIN32
+		// Linux port: would ask the system locale for its AM/PM designators
+		// (GetTimeFormatEx with the "tt" format). No locale data integration
+		// exists yet; empty is the same answer the Windows body gives for a
+		// locale without AM/PM designators (24-hour locales), and the shared
+		// unescapeTimeFormat() then drops the 't' specifiers.
+		(void)localeName;
+		(void)st;
+		return wstring();
+#else
 		std::wstring midday(MAX_PATH, L'\0');
 		const int ret = ::GetTimeFormatEx(localeName, 0, &st, middayFormat, midday.data(), static_cast<int>(midday.size()));
 		if (ret > 0)
@@ -1880,6 +2433,7 @@ namespace
 		else
 			midday.clear();
 		return midday;
+#endif
 	}
 
 	// Replaces conflicting time format specifiers by a special character.
@@ -1929,6 +2483,79 @@ namespace
 
 wstring getDateTimeStrFrom(const wstring& dateTimeFormat, const SYSTEMTIME& st)
 {
+#ifndef _WIN32
+	// Linux port: the Windows body chains GetTimeFormatEx (h/m/s/t) and
+	// GetDateFormatEx (d/y/g/M) over the same buffer. The tokens used by the
+	// callers (yyyy, yy, M, MM, d, dd, H, HH, h, hh, m, mm, s, ss, t, tt) are
+	// substituted directly here; unknown characters pass through unchanged.
+	// Documented divergence: the output is not localized (no locale data
+	// integration yet) and 'tt'/'t' collapse to nothing, like the Windows
+	// body does for a 24-hour locale. The 't'-escaping helpers are shared.
+	wstring newFormat = dateTimeFormat;
+	const bool hasMiddayFormat = escapeTimeFormat(newFormat);
+	(void)hasMiddayFormat;
+
+	wstring result;
+	result.reserve(newFormat.size());
+	for (size_t i = 0; i < newFormat.size(); ++i)
+	{
+		const wchar_t ch = newFormat[i];
+		const wchar_t next = (i + 1 < newFormat.size()) ? newFormat[i + 1] : L'\0';
+		auto appendPadded = [&result](unsigned int value, size_t width)
+		{
+			const wstring digits = std::to_wstring(value);
+			for (size_t p = digits.size(); p < width; ++p)
+				result.push_back(L'0');
+			result.append(digits);
+		};
+
+		switch (ch)
+		{
+			case L'y':
+				if (newFormat.compare(i, 4, L"yyyy") == 0) { i += 3; appendPadded(st.wYear, 4); }
+				else if (next == L'y') { ++i; appendPadded(st.wYear % 100, 2); }
+				else appendPadded(st.wYear % 100, 2);
+				break;
+			case L'M':
+				if (next == L'M') { ++i; appendPadded(st.wMonth, 2); }
+				else appendPadded(st.wMonth, 1);
+				break;
+			case L'd':
+				if (next == L'd') { ++i; appendPadded(st.wDay, 2); }
+				else appendPadded(st.wDay, 1);
+				break;
+			case L'H':
+				if (next == L'H') { ++i; appendPadded(st.wHour, 2); }
+				else appendPadded(st.wHour, 1);
+				break;
+			case L'h':
+			{
+				const unsigned int h12 = (st.wHour % 12 == 0) ? 12 : st.wHour % 12;
+				if (next == L'h') { ++i; appendPadded(h12, 2); }
+				else appendPadded(h12, 1);
+				break;
+			}
+			case L'm':
+				if (next == L'm') { ++i; appendPadded(st.wMinute, 2); }
+				else appendPadded(st.wMinute, 1);
+				break;
+			case L's':
+				if (next == L's') { ++i; appendPadded(st.wSecond, 2); }
+				else appendPadded(st.wSecond, 1);
+				break;
+			default:
+				// The timeFmtEscapeChar (escaped 't') markers pass through and
+				// are resolved below, exactly like in the Windows body.
+				result.push_back(ch);
+				break;
+		}
+	}
+
+	// 4. Now format only the AM/PM string (empty here: no locale data yet).
+	const wstring midday = getMiddayString(nullptr, st);
+	unescapeTimeFormat(result, midday);
+	return result;
+#else
 	const wchar_t* localeName = LOCALE_NAME_USER_DEFAULT;
 	const DWORD flags = 0;
 
@@ -1965,11 +2592,25 @@ wstring getDateTimeStrFrom(const wstring& dateTimeFormat, const SYSTEMTIME& st)
 	}
 
 	return {};
+#endif
 }
 
 // Don't forget to use DeleteObject(createdFont) before leaving the program
 HFONT createFont(const wchar_t* fontName, int fontSize, bool isBold, HWND hDestParent)
 {
+#ifndef _WIN32
+	// Linux port: would build a LOGFONT from the dialog font size stored in
+	// NppParameters (getDlgFontSize), scale it with DPIManagerV2 for the
+	// target window and create it with CreateFontIndirectW. None of the three
+	// exist yet (no font subsystem, no DPI manager, no adopted Parameters);
+	// the Windows body returns NULL when the font cannot be created, and so
+	// does this branch.
+	(void)fontName;
+	(void)fontSize;
+	(void)isBold;
+	(void)hDestParent;
+	return nullptr;
+#else
 	auto dlgFontSize = static_cast<WORD>(fontSize);
 	if (dlgFontSize == 0)
 	{
@@ -1985,10 +2626,33 @@ HFONT createFont(const wchar_t* fontName, int fontSize, bool isBold, HWND hDestP
 	::wcsncpy_s(logFont.lfFaceName, fontName, size_t{ LF_FACESIZE - 1 });
 
 	return ::CreateFontIndirectW(&logFont);
+#endif
 }
 
 bool removeReadOnlyFlagFromFileAttributes(const wchar_t* fileFullPath)
 {
+#ifndef _WIN32
+	// Linux port: the FILE_ATTRIBUTE_READONLY flag is the owner/group/other
+	// write permission in a POSIX filesystem. GetFileAttributes is a stat,
+	// SetFileAttributes a chmod that adds the owner-write bit; on a failure
+	// (missing file, or stat reports a directory) the Windows body returns
+	// false, and so does this branch. Divergence: the Windows attribute is
+	// file-global, here only the owner's write bit is restored.
+	std::error_code ec;
+	const std::filesystem::file_status status = std::filesystem::status(std::filesystem::path(fileFullPath), ec);
+	if (ec || !std::filesystem::is_regular_file(status))
+		return false;
+
+	const std::filesystem::perms cur = status.permissions();
+	if ((cur & std::filesystem::perms::owner_write) == std::filesystem::perms::none)
+	{
+		std::filesystem::permissions(std::filesystem::path(fileFullPath),
+			std::filesystem::perms::owner_write, std::filesystem::perm_options::add, ec);
+		if (ec)
+			return false;
+	}
+	return true;
+#else
 	DWORD dwFileAttribs = ::GetFileAttributes(fileFullPath);
 
 	if (dwFileAttribs == INVALID_FILE_ATTRIBUTES || (dwFileAttribs & FILE_ATTRIBUTE_DIRECTORY))
@@ -1996,12 +2660,35 @@ bool removeReadOnlyFlagFromFileAttributes(const wchar_t* fileFullPath)
 
 	dwFileAttribs &= ~FILE_ATTRIBUTE_READONLY;
 	return (::SetFileAttributes(fileFullPath, dwFileAttribs) != FALSE);
+#endif
 }
-
 // return false when failed, otherwise true and then the isChangedToReadOnly output will be set
 // accordingly to the changed file R/O-state
 bool toggleReadOnlyFlagFromFileAttributes(const wchar_t* fileFullPath, bool& isChangedToReadOnly)
 {
+#ifndef _WIN32
+	// Linux port: same FILE_ATTRIBUTE_READONLY <-> owner-write-bit mapping as
+	// removeReadOnlyFlagFromFileAttributes() above, in both directions, with
+	// the change reported through isChangedToReadOnly like the Windows body.
+	// The UAC-elevated retry path below has no meaning on Linux (no UAC); a
+	// chmod failure is reported as false.
+	std::error_code ec;
+	const std::filesystem::file_status status = std::filesystem::status(std::filesystem::path(fileFullPath), ec);
+	if (ec || !std::filesystem::is_regular_file(status))
+		return false;
+
+	const std::filesystem::perms cur = status.permissions();
+	const bool wasReadOnly = (cur & std::filesystem::perms::owner_write) == std::filesystem::perms::none;
+	// owner_write is the bit that maps to/from FILE_ATTRIBUTE_READONLY; it is
+	// added or removed, never a no-op replace.
+	std::filesystem::permissions(std::filesystem::path(fileFullPath), std::filesystem::perms::owner_write,
+		wasReadOnly ? std::filesystem::perm_options::add : std::filesystem::perm_options::remove, ec);
+	if (ec)
+		return false;
+
+	isChangedToReadOnly = !wasReadOnly;
+	return true;
+#else
 	DWORD dwFileAttribs = ::GetFileAttributes(fileFullPath);
 	if (dwFileAttribs == INVALID_FILE_ATTRIBUTES || (dwFileAttribs & FILE_ATTRIBUTE_DIRECTORY))
 		return false;
@@ -2039,6 +2726,7 @@ bool toggleReadOnlyFlagFromFileAttributes(const wchar_t* fileFullPath, bool& isC
 		}
 		return false;
 	}
+#endif
 }
 
 // "For file I/O, the "\\?\" prefix to a path string tells the Windows APIs to disable all string parsing
@@ -2157,11 +2845,17 @@ bool isUnsupportedFileName(const wchar_t* szFileName)
 
 bool isUncPath(const std::wstring& path)
 {
+	// Linux port: _wcsnicmp() with the C locale (POSIX wcsncasecmp); the rest
+	// of the function is pure string logic and shared.
 	// Extended-length UNC: \\?\UNC\server\share\... or //?/UNC/server/share/...
 	if (isWin32NamespacePrefixedFileName(path))
 	{
 		std::wstring rest = path.substr(4); // strip \\?\ or //?/
+#ifndef _WIN32
+		return (::wcsncasecmp(rest.c_str(), L"UNC\\", 4) == 0) || (::wcsncasecmp(rest.c_str(), L"UNC/", 4) == 0);
+#else
 		return (_wcsnicmp(rest.c_str(), L"UNC\\", 4) == 0) || (_wcsnicmp(rest.c_str(), L"UNC/", 4) == 0);
+#endif
 	}
 
 	// Plain UNC: GetFullPathNameW (and CreateFileW/FindFirstFileW's internal normalization)
@@ -2173,9 +2867,19 @@ bool isUncPath(const std::wstring& path)
 
 bool isUncFileUrl(const std::wstring& url)
 {
+	// Linux port: the same case-insensitive comparisons through the C locale
+	// (wcsncasecmp/wcscasecmp). The PathCreateFromUrlW sub-case is replaced by
+	// the URL prefix strip: "file://" followed by a UNC-looking remainder
+	// ("//host/share") is a UNC URL, anything else ("file:///C:/...") is a
+	// local URL. Documented divergence: PathCreateFromUrlW also performs
+	// percent-decoding, which is not reproduced here.
 	// file://server/share/... -> leaks NTLM. file:///C:/... or file://localhost/... does not.
 	// Scheme match must be case-insensitive
+#ifndef _WIN32
+	if (url.size() < 7 || ::wcsncasecmp(url.c_str(), L"file://", 7) != 0)
+#else
 	if (url.size() < 7 || _wcsnicmp(url.c_str(), L"file://", 7) != 0)
+#endif
 		return false;
 
 	size_t hostStart = 7; // after "file://"
@@ -2184,10 +2888,15 @@ bool isUncFileUrl(const std::wstring& url)
 	// backslashes here too (e.g. file://server\share\file.txt)
 	size_t hostEnd = url.find_first_of(L"/\\", hostStart);
 	std::wstring host = (hostEnd == std::wstring::npos) ? url.substr(hostStart) : url.substr(hostStart, hostEnd - hostStart);
- 
+
 	if (host.empty())
 	{
 		// it could be file:////host/sample.txt or file:///C:/sample.txt, which are both valid UNC paths.
+#ifndef _WIN32
+		// see the comment above: the converted path would be the URL without
+		// the "file://" scheme, so isUncPath() decides on that.
+		return isUncPath(url.substr(7));
+#else
 		if (url.length() <= MAX_PATH)
 		{
 			wchar_t path[MAX_PATH]{};
@@ -2195,8 +2904,13 @@ bool isUncFileUrl(const std::wstring& url)
 			return SUCCEEDED(::PathCreateFromUrlW(url.c_str(), path, &pathLen, 0)) && isUncPath(path);
 		}
 		else // very long path
+#endif
 		{
+#ifndef _WIN32
+			if (::wcsncasecmp(url.c_str(), L"file:////", 9) != 0) // not a UNC path, just a very long local file path
+#else
 			if (_wcsnicmp(url.c_str(), L"file:////", 9) != 0) // not a UNC path, just a very long local file path
+#endif
 			{
 				return false;
 			}
@@ -2212,7 +2926,11 @@ bool isUncFileUrl(const std::wstring& url)
 	if (host == L".")
 		return false;
 
+#ifndef _WIN32
+	if (::wcscasecmp(host.c_str(), L"localhost") == 0)
+#else
 	if (_wcsicmp(host.c_str(), L"localhost") == 0)
+#endif
 		return false;
 
 	if (host == L"127.0.0.1" || host == L"::1" || host == L"[::1]")
@@ -2282,6 +3000,14 @@ Version::Version(const wstring& versionStr)
 
 void Version::setVersionFrom(const wstring& filePath)
 {
+#ifndef _WIN32
+	// Linux port: would read the VERSIONINFO resource of a PE file
+	// (GetFileVersionInfoSize/GetFileVersionInfoW/VerQueryValueW). There is no
+	// PE version-info parser on Linux; the version stays 0/0/0/0, which is
+	// the "empty version" this class represents and what Windows callers see
+	// when the file carries no version info at all.
+	(void)filePath;
+#else
 	if (filePath.empty() || !doesFileExist(filePath.c_str()))
 		return;
 
@@ -2304,6 +3030,7 @@ void Version::setVersionFrom(const wstring& filePath)
 		_patch = (lpFileInfo->dwFileVersionLS & 0xFFFF0000) >> 16;
 		_build = lpFileInfo->dwFileVersionLS & 0x0000FFFF;
 	}
+#endif
 }
 
 wstring Version::toString() const
@@ -2413,6 +3140,10 @@ static constexpr DWORD DEFAULT_MILLISEC = 3000;
 
 //----------------------------------------------------
 
+#ifdef _WIN32
+// Windows-only worker structures of the two *WithTimeout() functions below;
+// they exist to run the query on a worker thread and kill it on timeout, and
+// nothing portable needs them.
 struct GetDiskFreeSpaceParamResult
 {
 	std::wstring _dirPath;
@@ -2430,9 +3161,30 @@ static DWORD WINAPI getDiskFreeSpaceExWorker(void* data)
 	inAndOut->_isTimeoutReached = false;
 	return ERROR_SUCCESS;
 }
+#endif // _WIN32
 
 BOOL getDiskFreeSpaceWithTimeout(const wchar_t* dirPath, ULARGE_INTEGER* freeBytesForUser, DWORD milliSec2wait, bool* isTimeoutReached)
 {
+#ifndef _WIN32
+	// Linux port: GetDiskFreeSpaceExW is statvfs in disguise;
+	// std::filesystem::space() reports the bytes available to the user, which
+	// is what the caller checks. Documented divergence: the Windows body runs
+	// the query on a worker thread and abandons it after the timeout so that a
+	// hanging network share cannot block the caller; the portable call runs
+	// synchronously and always reports "not timed out" because it completed.
+	(void)milliSec2wait;
+	std::error_code ec;
+	const std::filesystem::space_info info = std::filesystem::space(std::filesystem::path(dirPath), ec);
+	if (ec)
+		return FALSE;
+
+	const unsigned long long available = static_cast<unsigned long long>(info.available);
+	freeBytesForUser->LowPart = static_cast<DWORD>(available & 0xFFFFFFFFu);
+	freeBytesForUser->HighPart = static_cast<DWORD>(available >> 32);
+	if (isTimeoutReached != nullptr)
+		*isTimeoutReached = false;
+	return TRUE;
+#else
 	GetDiskFreeSpaceParamResult data(dirPath);
 
 	HANDLE hThread = ::CreateThread(NULL, 0, getDiskFreeSpaceExWorker, &data, 0, NULL);
@@ -2463,10 +3215,46 @@ BOOL getDiskFreeSpaceWithTimeout(const wchar_t* dirPath, ULARGE_INTEGER* freeByt
 		*isTimeoutReached = data._isTimeoutReached;
 
 	return data._result;
+#endif
 }
 
 bool isEnoughFreeDiskSpace(const wchar_t* dirPath, const ULARGE_INTEGER minBytesRequested, bool withTimeoutIO)
 {
+#ifndef _WIN32
+	// Linux port: same query as above (directly, or through the timeout
+	// wrapper). The seam's ULARGE_INTEGER carries the 64-bit value as
+	// LowPart/HighPart (there is no QuadPart member), so the comparison is
+	// made on the reconstructed value.
+	const auto toU64 = [](const ULARGE_INTEGER& v) -> unsigned long long
+	{
+		return (static_cast<unsigned long long>(v.HighPart) << 32) | v.LowPart;
+	};
+
+	ULARGE_INTEGER freeBytesForUser{};
+	if (withTimeoutIO)
+	{
+		if (!getDiskFreeSpaceWithTimeout(dirPath, &freeBytesForUser))
+			return false; // cannot determine, rather return false here
+	}
+	else
+	{
+		std::error_code ec;
+		const std::filesystem::space_info info = std::filesystem::space(std::filesystem::path(dirPath), ec);
+		if (ec)
+			return false; // cannot determine, rather return false here
+		const unsigned long long available = static_cast<unsigned long long>(info.available);
+		freeBytesForUser.LowPart = static_cast<DWORD>(available & 0xFFFFFFFFu);
+		freeBytesForUser.HighPart = static_cast<DWORD>(available >> 32);
+	}
+
+	// beware that if a file already exists on disk and the checking here is for a "Save" but not for a "SaveAsDifferentFile" op,
+	// the file current size on disk should also be taken into account (subtracted from) for the overall minBytesRequested param
+	// since the file itself will be overwritten
+	if (toU64(freeBytesForUser) < toU64(minBytesRequested))
+		return false; // not enough
+	else
+		return true; // ok, enough
+#else
 	ULARGE_INTEGER freeBytesForUser{};
 	if (withTimeoutIO)
 	{
@@ -2486,12 +3274,14 @@ bool isEnoughFreeDiskSpace(const wchar_t* dirPath, const ULARGE_INTEGER minBytes
 		return false; // not enough
 	else
 		return true; // ok, enough
+#endif
 }
 
 
 
 //----------------------------------------------------
 
+#ifdef _WIN32
 struct GetAttrExParamResult
 {
 	wstring _filePath;
@@ -2515,10 +3305,66 @@ static DWORD WINAPI getFileAttributesExWorker(void* data)
 	inAndOut->_isTimeoutReached = false;
 	return ERROR_SUCCESS;
 }
+#endif // _WIN32
 
 BOOL getFileAttributesExWithTimeout(const wchar_t* filePath, WIN32_FILE_ATTRIBUTE_DATA* fileAttr,
 	DWORD milliSec2wait, bool* isTimeoutReached, DWORD* pdwWin32ApiError)
 {
+#ifndef _WIN32
+	// Linux port: GetFileAttributesExW is stat() in disguise. The attribute
+	// bits map to the POSIX mode (directory / owner-write-bit for READONLY,
+	// otherwise NORMAL), the size and the times come from the same stat;
+	// the creation time does not exist on a POSIX filesystem and is left
+	// zeroed (no data is invented). Documented divergence: like
+	// getDiskFreeSpaceWithTimeout() above, the call is synchronous and the
+	// timeout parameter is not effective; the error code is the POSIX errno
+	// mapped to its usual Win32 counterpart (access denied / not found),
+	// which is what callers compare against.
+	(void)milliSec2wait;
+
+	struct ::stat st{};
+	if (::stat(std::filesystem::path(filePath).c_str(), &st) != 0)
+	{
+		fileAttr->dwFileAttributes = INVALID_FILE_ATTRIBUTES_VALUE;
+		if (pdwWin32ApiError != nullptr)
+			*pdwWin32ApiError = (errno == EACCES) ? ERROR_ACCESS_DENIED_VALUE : ERROR_FILE_NOT_FOUND_VALUE;
+		if (isTimeoutReached != nullptr)
+			*isTimeoutReached = false;
+		return FALSE;
+	}
+
+	auto fileTimeFromTimespec = [](const struct ::timespec& ts) -> FILETIME
+	{
+		// 100-nanosecond intervals between 1601-01-01 and 1970-01-01.
+		static constexpr unsigned long long epochDiff = 116444736000000000ULL;
+		const unsigned long long t = epochDiff
+			+ static_cast<unsigned long long>(ts.tv_sec) * 10000000ULL
+			+ static_cast<unsigned long long>(ts.tv_nsec) / 100ULL;
+		FILETIME ft{};
+		ft.dwLowDateTime = static_cast<DWORD>(t & 0xFFFFFFFFu);
+		ft.dwHighDateTime = static_cast<DWORD>(t >> 32);
+		return ft;
+	};
+
+	fileAttr->dwFileAttributes = S_ISDIR(st.st_mode)
+		? FILE_ATTRIBUTE_DIRECTORY_VALUE
+		: FILE_ATTRIBUTE_NORMAL_VALUE;
+	if (!S_ISDIR(st.st_mode) && !(st.st_mode & S_IWUSR))
+		fileAttr->dwFileAttributes |= FILE_ATTRIBUTE_READONLY_VALUE;
+
+	fileAttr->ftCreationTime.dwLowDateTime = 0; // no creation time on POSIX
+	fileAttr->ftCreationTime.dwHighDateTime = 0;
+	fileAttr->ftLastAccessTime = fileTimeFromTimespec(st.st_atim);
+	fileAttr->ftLastWriteTime = fileTimeFromTimespec(st.st_mtim);
+	fileAttr->nFileSizeHigh = static_cast<DWORD>(static_cast<unsigned long long>(st.st_size) >> 32);
+	fileAttr->nFileSizeLow = static_cast<DWORD>(static_cast<unsigned long long>(st.st_size) & 0xFFFFFFFFu);
+
+	if (isTimeoutReached != nullptr)
+		*isTimeoutReached = false;
+	if (pdwWin32ApiError != nullptr)
+		*pdwWin32ApiError = ERROR_SUCCESS_VALUE;
+	return TRUE;
+#else
 	GetAttrExParamResult data(filePath);
 
 	HANDLE hThread = ::CreateThread(NULL, 0, getFileAttributesExWorker, &data, 0, NULL);
@@ -2552,30 +3398,57 @@ BOOL getFileAttributesExWithTimeout(const wchar_t* filePath, WIN32_FILE_ATTRIBUT
 		*pdwWin32ApiError = data._error;
 
 	return data._result;
+#endif
 }
 
 bool doesFileExist(const wchar_t* filePath, DWORD milliSec2wait, bool* isTimeoutReached)
 {
+#ifndef _WIN32
+	// Linux port: same query through the portable getFileAttributesExWithTimeout()
+	// above; the SDK constants appear here with their values (see the portable
+	// constants block at the top of this file).
+	WIN32_FILE_ATTRIBUTE_DATA attributes{};
+	attributes.dwFileAttributes = INVALID_FILE_ATTRIBUTES_VALUE;
+	getFileAttributesExWithTimeout(filePath, &attributes, milliSec2wait, isTimeoutReached);
+	return (attributes.dwFileAttributes != INVALID_FILE_ATTRIBUTES_VALUE && !(attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY_VALUE));
+#else
 	WIN32_FILE_ATTRIBUTE_DATA attributes{};
 	attributes.dwFileAttributes = INVALID_FILE_ATTRIBUTES;
 	getFileAttributesExWithTimeout(filePath, &attributes, milliSec2wait, isTimeoutReached);
 	return (attributes.dwFileAttributes != INVALID_FILE_ATTRIBUTES && !(attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY));
+#endif
 }
 
 bool doesDirectoryExist(const wchar_t* dirPath, DWORD milliSec2wait, bool* isTimeoutReached)
 {
+#ifndef _WIN32
+	// Linux port: same query through the portable getFileAttributesExWithTimeout().
+	WIN32_FILE_ATTRIBUTE_DATA attributes{};
+	attributes.dwFileAttributes = INVALID_FILE_ATTRIBUTES_VALUE;
+	getFileAttributesExWithTimeout(dirPath, &attributes, milliSec2wait, isTimeoutReached);
+	return (attributes.dwFileAttributes != INVALID_FILE_ATTRIBUTES_VALUE && (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY_VALUE));
+#else
 	WIN32_FILE_ATTRIBUTE_DATA attributes{};
 	attributes.dwFileAttributes = INVALID_FILE_ATTRIBUTES;
 	getFileAttributesExWithTimeout(dirPath, &attributes, milliSec2wait, isTimeoutReached);
 	return (attributes.dwFileAttributes != INVALID_FILE_ATTRIBUTES && (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY));
+#endif
 }
 
 bool doesPathExist(const wchar_t* path, DWORD milliSec2wait, bool* isTimeoutReached)
 {
+#ifndef _WIN32
+	// Linux port: same query through the portable getFileAttributesExWithTimeout().
+	WIN32_FILE_ATTRIBUTE_DATA attributes{};
+	attributes.dwFileAttributes = INVALID_FILE_ATTRIBUTES_VALUE;
+	getFileAttributesExWithTimeout(path, &attributes, milliSec2wait, isTimeoutReached);
+	return (attributes.dwFileAttributes != INVALID_FILE_ATTRIBUTES_VALUE);
+#else
 	WIN32_FILE_ATTRIBUTE_DATA attributes{};
 	attributes.dwFileAttributes = INVALID_FILE_ATTRIBUTES;
 	getFileAttributesExWithTimeout(path, &attributes, milliSec2wait, isTimeoutReached);
 	return (attributes.dwFileAttributes != INVALID_FILE_ATTRIBUTES);
+#endif
 }
 
 #if defined(__GNUC__) && __GNUC__ > 8
@@ -2590,6 +3463,16 @@ bool doesPathExist(const wchar_t* path, DWORD milliSec2wait, bool* isTimeoutReac
 // (this func handles also possible extended monitors mode aka the MS Virtual Screen)
 bool isWindowVisibleOnAnyMonitor(const RECT& rectWndIn)
 {
+#ifndef _WIN32
+	// Linux port: would check the rectangle against the virtual screen and
+	// against every monitor (GetSystemMetrics/IntersectRect/
+	// EnumDisplayMonitors). No display-server integration exists yet, so
+	// visibility cannot be confirmed; false is the honest "not confirmed
+	// visible" answer (the Windows body also returns false when the window
+	// lies outside every monitor).
+	(void)rectWndIn;
+	return false;
+#else
 	struct Param4InOut
 	{
 		const RECT& rectWndIn;
@@ -2631,6 +3514,7 @@ bool isWindowVisibleOnAnyMonitor(const RECT& rectWndIn)
 	Param4InOut param4InOut{ rectWndIn, false };
 	::EnumDisplayMonitors(NULL, &rectVirtualScreen, callback, reinterpret_cast<LPARAM>(&param4InOut));
 	return param4InOut.isWndVisibleOut;
+#endif
 }
 
 #if defined(_MSC_VER)
@@ -2639,6 +3523,13 @@ bool isWindowVisibleOnAnyMonitor(const RECT& rectWndIn)
 
 bool isCoreWindows()
 {
+#ifndef _WIN32
+	// Linux port: asks whether the OS is a Windows Server "Core" install
+	// (GetVersionEx/GetProductInfo plus the registry). The question has no
+	// meaning on Linux; the Windows body answers false for any non-Core
+	// Windows, which is the only answer that exists here.
+	return false;
+#else
 	bool isCoreWindows = false;
 
 	// older Windows (Windows Server 2008 R2-) check 1st
@@ -2692,10 +3583,24 @@ bool isCoreWindows()
 	}
 
 	return isCoreWindows;
+#endif
 }
 
 bool ControlInfoTip::init(HINSTANCE hInst, HWND ctrl2attached, HWND ctrl2attachedParent, const wstring& tipStr, bool isRTL, unsigned int remainTimeMillisecond /* = 0 */, int maxWidth /* = 200 */)
 {
+#ifndef _WIN32
+	// Linux port: would create the tooltip window, attach it to the control
+	// (TTM_ADDTOOL, TTM_TRACK) and arm the hide timer. No tooltip widget
+	// exists yet; false is the Windows body's answer when creation fails.
+	(void)hInst;
+	(void)ctrl2attached;
+	(void)ctrl2attachedParent;
+	(void)tipStr;
+	(void)isRTL;
+	(void)remainTimeMillisecond;
+	(void)maxWidth;
+	return false;
+#else
 	_hWndInfoTip = CreateWindowEx(isRTL ? WS_EX_LAYOUTRTL : 0, TOOLTIPS_CLASS, NULL,
 		WS_POPUP | TTS_ALWAYSTIP | TTS_BALLOON,
 		CW_USEDEFAULT, CW_USEDEFAULT,
@@ -2726,10 +3631,18 @@ bool ControlInfoTip::init(HINSTANCE hInst, HWND ctrl2attached, HWND ctrl2attache
 		SetTimer(ctrl2attachedParent, IDT_HIDE_TOOLTIP, remainTimeMillisecond, NULL);
 
 	return true;
+#endif
 }
 
 void ControlInfoTip::show(showPosition pos) const
 {
+#ifndef _WIN32
+	// Linux port: would move and show the tracked tooltip window; no tooltip
+	// was ever created (see init() above), and the guard below is the same
+	// one the Windows body applies first.
+	(void)pos;
+	if (!isValid())	return;
+#else
 	if (!isValid())	return;
 
 	RECT rcComboBox;
@@ -2748,15 +3661,22 @@ void ControlInfoTip::show(showPosition pos) const
 
 	SendMessage(_hWndInfoTip, TTM_TRACKPOSITION, 0, MAKELPARAM(xPos, yPos));
 	::SendMessage(_hWndInfoTip, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&_toolInfo));
+#endif
 }
 
 void ControlInfoTip::hide()
 {
 	if (_hWndInfoTip)
 	{
+#ifndef _WIN32
+		// Linux port: no tooltip window exists (see init() above); the handle
+		// stays null and the destructor's hide() call keeps working.
+		_hWndInfoTip = nullptr;
+#else
 		::SendMessage(_hWndInfoTip, TTM_TRACKACTIVATE, FALSE, reinterpret_cast<LPARAM>(&_toolInfo));
 		DestroyWindow(_hWndInfoTip);
 		_hWndInfoTip = nullptr;
+#endif
 	}
 }
 
@@ -2769,9 +3689,22 @@ DWORD invokeNppUacOp(const std::wstring& strCmdLineParams)
 	if ((strCmdLineParams.length() == 0) || (strCmdLineParams.length() > (UINT16_MAX / sizeof(WCHAR))))
 	{
 		// no cmdline or it exceeds the current max WinOS 32767 WCHARs
+#ifndef _WIN32
+		return ERROR_INVALID_PARAMETER_VALUE;
+#else
 		return ERROR_INVALID_PARAMETER;
+#endif
 	}
 
+#ifndef _WIN32
+	// Linux port: would re-launch Notepad++ itself through the UAC prompt
+	// (ShellExecuteExW with the "runas" verb), wait for it and report its
+	// exit code. There is no UAC on Linux, so the elevation was not
+	// performed; ERROR_CANCELLED is the value Windows reports when the
+	// elevation prompt is declined and no operation took place.
+	(void)strCmdLineParams;
+	return ERROR_CANCELLED_VALUE;
+#else
 	wchar_t wszNppFullPath[MAX_PATH]{};
 	::SetLastError(NO_ERROR);
 	if (!::GetModuleFileName(NULL, wszNppFullPath, MAX_PATH) || (::GetLastError() == ERROR_INSUFFICIENT_BUFFER))
@@ -2799,10 +3732,27 @@ DWORD invokeNppUacOp(const std::wstring& strCmdLineParams)
 	}
 
 	return dwError;
+#endif
 }
 
 bool fileTimeToYMD(const FILETIME& ft, int& yyyymmdd)
 {
+#ifndef _WIN32
+	// Linux port: FILETIME is 100-nanosecond intervals since 1601-01-01;
+	// converted to a POSIX time and formatted with the local timezone, which
+	// is what SystemTimeToTzSpecificLocalTime does on Windows.
+	static constexpr unsigned long long epochDiff = 116444736000000000ULL; // 1601 -> 1970, in 100ns units
+	const unsigned long long t100ns = (static_cast<unsigned long long>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+	if (t100ns < epochDiff)
+		return false; // before 1970: not representable as a POSIX time
+	const ::time_t seconds = static_cast<::time_t>((t100ns - epochDiff) / 10000000ULL);
+	::tm tmLocal{};
+	if (!localtime_r(&seconds, &tmLocal))
+		return false;
+
+	yyyymmdd = ((tmLocal.tm_year + 1900) * 10000) + ((tmLocal.tm_mon + 1) * 100) + tmLocal.tm_mday;
+	return true;
+#else
 	SYSTEMTIME stUtc;
 	SYSTEMTIME stLocal;
 
@@ -2815,10 +3765,48 @@ bool fileTimeToYMD(const FILETIME& ft, int& yyyymmdd)
 	yyyymmdd = (stLocal.wYear * 10000) + (stLocal.wMonth * 100) + stLocal.wDay;
 
 	return true;
+#endif
 }
 
 void expandEnv(wstring& path2Expand)
 {
+#ifndef _WIN32
+	// Linux port: ExpandEnvironmentStringsW replaces %VAR% references with
+	// the values of the process environment (leaving an unknown reference
+	// as-is, which is the Windows behaviour). Notepad++ configuration
+	// carries %VAR% references even when the paths themselves are native.
+	wstring expanded;
+	size_t i = 0;
+	while (i < path2Expand.size())
+	{
+		const size_t start = path2Expand.find(L'%', i);
+		if (start == wstring::npos)
+			break; // no more references; the rest is literal
+		const size_t end = path2Expand.find(L'%', start + 1);
+		if (end == wstring::npos)
+			break; // an unmatched '%' stays literal
+
+		expanded.append(path2Expand, i, start - i);
+		const wstring varName = path2Expand.substr(start + 1, end - start - 1);
+		if (varName.empty() || varName.find(L'%') != wstring::npos)
+		{
+			// not a %VAR% reference after all; keep it verbatim
+			expanded.append(path2Expand, start, end - start + 1);
+		}
+		else
+		{
+			const std::string narrowName(varName.begin(), varName.end()); // env names are ASCII
+			const char* value = ::getenv(narrowName.c_str());
+			if (value)
+				expanded.append(string2wstring(value));
+			else
+				expanded.append(path2Expand, start, end - start + 1); // unknown reference stays as-is
+		}
+		i = end + 1;
+	}
+	expanded.append(path2Expand, i, path2Expand.size() - i);
+	path2Expand = std::move(expanded);
+#else
 	wchar_t buffer[MAX_PATH] = { '\0' };
 	// This returns the resulting string length or 0 in case of error.
 	DWORD ret = ::ExpandEnvironmentStringsW(path2Expand.c_str(), buffer, static_cast<DWORD>(std::size(buffer)));
@@ -2837,10 +3825,24 @@ void expandEnv(wstring& path2Expand)
 			path2Expand = buffer2.data();
 		}
 	}
+#endif
 }
 
 HRESULT openInExplorerAndSelect(const wchar_t* path)
 {
+#ifndef _WIN32
+	// Linux port: the existence check below is real (doesPathExist is
+	// portable); the reveal itself would go through SHParseDisplayName and
+	// SHOpenFolderAndSelectItems after initializing COM. No shell
+	// integration exists yet, so after a confirmed-existing path the answer
+	// is E_FAIL -- the Windows body's answer when the shell call fails.
+	if (!doesPathExist(path))
+		return E_FAIL_VALUE; // the Windows HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+
+	ScopedCOMInit com;
+	(void)com;
+	return E_FAIL_VALUE;
+#else
 	if (!doesPathExist(path))
 		return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
 
@@ -2856,10 +3858,32 @@ HRESULT openInExplorerAndSelect(const wchar_t* path)
 		::CoTaskMemFree(pidl);
 	}
 	return hr;
+#endif
 }
 
 bool needsElevation4Access(const std::wstring& path2check, bool bWriteAccess)
 {
+#ifndef _WIN32
+	// Linux port: would test whether opening the path with the requested
+	// access fails with ERROR_ACCESS_DENIED, i.e. whether the operation needs
+	// administrator rights, and Windows would then offer the UAC relaunch.
+	// No elevation mechanism exists on Linux, so the "needs elevation" state
+	// cannot be acted upon; the existence check runs (real, through the
+	// portable getFileAttributesExWithTimeout) and the answer is false --
+	// the "no elevation required" result, which lets callers proceed and
+	// report a real access error if there is one.
+	(void)bWriteAccess;
+
+	WIN32_FILE_ATTRIBUTE_DATA attribs{};
+	attribs.dwFileAttributes = INVALID_FILE_ATTRIBUTES_VALUE;
+	const BOOL bGetAttribs = getFileAttributesExWithTimeout(path2check.c_str(), &attribs);
+	if (!bGetAttribs || (attribs.dwFileAttributes == INVALID_FILE_ATTRIBUTES_VALUE))
+	{
+		// either the getFileAttributesExWithTimeout failed or the path2check (file or dir) does not exist
+		return false;
+	}
+	return false;
+#else
 	namespace fs = std::filesystem;
 
 	WIN32_FILE_ATTRIBUTE_DATA attribs{};
@@ -2945,6 +3969,7 @@ bool needsElevation4Access(const std::wstring& path2check, bool bWriteAccess)
 
 	// an elevation will not help us here (HW R/O, file-in-use locks, complex restrictive ACLs, etc.)
 	return false;
+#endif
 }
 
 bool nppCopyDataDigest(ULONG_PTR dwData, const void* data, DWORD cb, NppDigest& out)

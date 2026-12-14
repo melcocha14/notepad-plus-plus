@@ -8,3 +8,5 @@
 /t_utf8_16_asan
 /t_localization
 /t_localization_asan
+/t_common
+/t_common_asan

@@ -143,3 +143,47 @@ clean: t_localization_clean
 .PHONY: t_localization_clean
 t_localization_clean:
 	rm -f $(LOCALIZATION_TARGET) $(LOCALIZATION_TARGET)_asan
+
+# ---------------------------------------------------------------------------
+# t_common — standalone harness for the shared helpers
+# (PowerEditor/src/MISC/Common/Common.{h,cpp}). Appended below the original
+# rules; the original targets above are extended by extra prerequisites, not
+# rewritten.
+# ---------------------------------------------------------------------------
+
+COMMON_TARGET := t_common
+COMMON_SOURCES := t_common.cpp $(SRC_DIR)/MISC/Common/Common.cpp \
+	$(SRC_DIR)/MISC/sha2/sha-256.cpp \
+	$(PLATFORM_DIR)/npp_unicode.cpp
+COMMON_HEADERS := $(SRC_DIR)/MISC/Common/Common.h
+
+# Include paths for this target: -I$(SRC_DIR)/platform/compat so that the
+# #include <windows.h> in Common.h resolves to the seam; -I$(PLATFORM_DIR)
+# for <npp_unicode.h>; -I$(SRC_DIR)/MISC/sha2 for sha-256.h (Common.cpp's
+# portable nppCopyDataDigest keeps it).
+COMMON_CXXFLAGS := -std=c++20 $(filter-out -std=c++17,$(CXXFLAGS)) \
+	-I$(SRC_DIR)/platform/compat -I$(PLATFORM_DIR) -I$(SRC_DIR)/MISC/sha2 \
+	-I$(SRC_DIR)/MISC/Common
+
+$(COMMON_TARGET): $(COMMON_SOURCES) $(COMMON_HEADERS)
+	$(CXX) $(COMMON_CXXFLAGS) $(COMMON_SOURCES) -o $@
+
+.PHONY: t_common_run t_common_sanitize_run
+
+t_common_run: $(COMMON_TARGET)
+	./$(COMMON_TARGET)
+
+$(COMMON_TARGET)_asan: $(COMMON_SOURCES) $(COMMON_HEADERS)
+	$(CXX) $(COMMON_CXXFLAGS) -g -fsanitize=address,undefined -fno-omit-frame-pointer $(COMMON_SOURCES) -o $@
+
+t_common_sanitize_run: $(COMMON_TARGET)_asan
+	./$(COMMON_TARGET)_asan
+
+all: $(COMMON_TARGET)
+test: t_common_run
+sanitize: t_common_sanitize_run
+clean: t_common_clean
+
+.PHONY: t_common_clean
+t_common_clean:
+	rm -f $(COMMON_TARGET) $(COMMON_TARGET)_asan

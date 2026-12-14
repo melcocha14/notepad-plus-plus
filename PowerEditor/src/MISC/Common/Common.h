@@ -21,6 +21,18 @@
 
 #include <commctrl.h>
 
+#ifndef _WIN32
+// Linux port: the seam deliberately leaves the Win32 code-page constants
+// undefined so that their use stays a coupling signal. The portable branches
+// of Common.cpp treat every code-page argument as UTF-8 (decision D6: the
+// port is UTF-8 end to end, wchar_t is UTF-32 on Linux), so the only constant
+// the declarations below need is CP_UTF8. The SDK value is 65001; the guarded
+// #define follows the localization.h / Utf8_16.h precedent for values the
+// seam intentionally omits. Keep in sync when the seam starts to define it.
+#ifndef CP_UTF8
+#define CP_UTF8 65001
+#endif
+#endif
 #include <algorithm>
 #include <locale>
 #include <string>
@@ -319,6 +331,14 @@ void expandEnv(std::wstring& path2Expand);
 class ScopedCOMInit final // never use this in DllMain
 {
 public:
+#ifndef _WIN32
+	// Linux port: no COM exists on Linux, so the guard can never become
+	// active. isInitialized() answers false -- the same answer Windows gives
+	// when CoInitializeEx fails -- so callers take their failure path instead
+	// of using a COM object that does not exist.
+	ScopedCOMInit() = default;
+	~ScopedCOMInit() = default;
+#else
 	ScopedCOMInit() {
 		HRESULT hr = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); // attempt STA init 1st (older CoInitialize(NULL))
 		if (hr == RPC_E_CHANGED_MODE) {
@@ -336,6 +356,7 @@ public:
 			::CoUninitialize();
 		}
 	}
+#endif
 
 	bool isInitialized() const {
 		return _bInitialized;
