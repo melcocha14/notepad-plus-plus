@@ -402,6 +402,83 @@ wstring purgeMenuItemString(const wchar_t * menuItemStr, bool keepAmpersand)
 
 const wchar_t* WcharMbcsConvertor::char2wchar(const char* mbcs2Convert, size_t codepage, int lenMbcs, int* pLenWc, int* pBytesNotProcessed)
 {
+#ifndef _WIN32
+	// Portable branch (Linux port, decision D6): every codepage argument is treated
+	// as UTF-8, like the already-recabled string2wstring()/wstring2string() do. The
+	// Windows contract is reproduced exactly, in particular the terminator-in-length
+	// difference between a -1 and an explicit length, which getSizeW() exposes.
+	// See port/converters-spec.md.
+	// npp-port-converters BEGIN char2wchar-length
+	(void)codepage;
+
+	// Do not process NULL pointer
+	if (!mbcs2Convert)
+		return nullptr;
+
+	// Do not process empty strings
+	if (lenMbcs == 0 || (lenMbcs == -1 && mbcs2Convert[0] == 0))
+	{
+		_wideCharStr.empty();
+		return _wideCharStr;
+	}
+
+	// The converted text, without the terminator. For a -1 length the terminator
+	// counts into lenWc (MultiByteToWideChar(…, -1, …) counts it), for an explicit
+	// length it goes to the extra slot sizeTo() provides.
+	std::wstring converted;
+	int bytesNotProcessed = 0;
+	int lenWc = 0;
+
+	if (lenMbcs == -1)
+	{
+		converted = npp::unicode::utf8ToWideCString(mbcs2Convert);
+		lenWc = static_cast<int>(converted.size()) + 1;
+	}
+	else if (lenMbcs > 0)
+	{
+		// A multi-byte character cut at the end of the buffer is not converted now
+		// and is reported in bytesNotProcessed, so callers always make progress.
+		// Windows never reports the whole buffer as unprocessed (it converts an
+		// only-character buffer with replacement instead), hence the guard.
+		std::size_t notProcessed = 0;
+		std::wstring candidate = npp::unicode::utf8ToWidePartial(mbcs2Convert, static_cast<std::size_t>(lenMbcs), &notProcessed);
+		if (notProcessed < static_cast<std::size_t>(lenMbcs))
+		{
+			converted = candidate;
+			lenWc = static_cast<int>(converted.size());
+			bytesNotProcessed = static_cast<int>(notProcessed);
+		}
+		else
+		{
+			// The whole buffer is one incomplete character: convert it with
+			// replacement (one U+FFFD) instead of reporting it.
+			converted = npp::unicode::utf8ToWide(mbcs2Convert, static_cast<std::size_t>(lenMbcs));
+			lenWc = static_cast<int>(converted.size());
+		}
+	}
+	// Any other negative length is an invalid argument and converts nothing, like on Windows.
+
+	if (lenWc > 0)
+	{
+		_wideCharStr.sizeTo(lenWc);
+		wchar_t* const out = _wideCharStr;
+		std::copy(converted.begin(), converted.end(), out);
+		if (lenMbcs == -1)
+			_wideCharStr[lenWc - 1] = '\0';
+		else
+			_wideCharStr[lenWc] = '\0';
+	}
+	else
+		_wideCharStr.empty();
+
+	if (pLenWc)
+		*pLenWc = lenWc;
+	if (pBytesNotProcessed)
+		*pBytesNotProcessed = bytesNotProcessed;
+
+	return _wideCharStr;
+	// npp-port-converters END char2wchar-length
+#else
 	// Do not process NULL pointer
 	if (!mbcs2Convert)
 		return nullptr;
@@ -475,6 +552,7 @@ const wchar_t* WcharMbcsConvertor::char2wchar(const char* mbcs2Convert, size_t c
 		*pBytesNotProcessed = bytesNotProcessed;
 
 	return _wideCharStr;
+#endif
 }
 
 
@@ -482,6 +560,77 @@ const wchar_t* WcharMbcsConvertor::char2wchar(const char* mbcs2Convert, size_t c
 // which are converted to the corresponding indexes in the returned wchar_t string.
 const wchar_t* WcharMbcsConvertor::char2wchar(const char* mbcs2Convert, size_t codepage, intptr_t* mstart, intptr_t* mend, int mbcsLen)
 {
+#ifndef _WIN32
+	// Portable branch (Linux port, decision D6). See port/converters-spec.md and
+	// the comment in the char2wchar(…, lenMbcs, …) overload above. "mstart" and
+	// "mend" are pointers to indexes in mbcs2Convert, which are converted to the
+	// corresponding indexes in the returned wchar_t string.
+	// npp-port-converters BEGIN char2wchar-offsets
+	(void)codepage;
+
+	// Do not process NULL pointer
+	if (!mbcs2Convert) return nullptr;
+
+	// Note: mbcsLen == 0 never reaches the conversion (the early return below
+	// handles it), so the Windows ternary 'mbcsLen ? mbcsLen : -1' only ever
+	// sees -1 or a positive length here.
+	if (mbcsLen == 0 || (mbcsLen == -1 && mbcs2Convert[0] == 0))
+	{
+		_wideCharStr.empty();
+		*mstart = 0;
+		*mend = 0;
+		return _wideCharStr;
+	}
+
+	std::wstring converted;
+	int len = 0;
+
+	if (mbcsLen == -1)
+	{
+		converted = npp::unicode::utf8ToWideCString(mbcs2Convert);
+		len = static_cast<int>(converted.size()) + 1; // terminator included, like the -1 call
+	}
+	else if (mbcsLen > 0)
+	{
+		converted = npp::unicode::utf8ToWide(mbcs2Convert, static_cast<std::size_t>(mbcsLen));
+		len = static_cast<int>(converted.size());
+	}
+	// Any other negative length is an invalid argument and converts nothing, like on Windows.
+
+	if (len > 0)
+	{
+		_wideCharStr.sizeTo(len);
+		wchar_t* const out = _wideCharStr;
+		std::copy(converted.begin(), converted.end(), out);
+		if (mbcsLen == -1)
+			_wideCharStr[len - 1] = '\0';
+		else
+			_wideCharStr[len] = '\0';
+
+		const intptr_t mbcsLen2 = mbcsLen ? mbcsLen : static_cast<intptr_t>(std::strlen(mbcs2Convert));
+		// A negative offset is an invalid argument and maps to 0, like the failed
+		// Windows call it replaces.
+		const auto asIndex = [](intptr_t offset) -> std::size_t { return offset < 0 ? 0u : static_cast<std::size_t>(offset); };
+		if (*mstart < mbcsLen2 && *mend <= mbcsLen2) // note the <= for *mend
+		{
+			*mstart = static_cast<intptr_t>(npp::unicode::utf8OffsetToWideOffset(mbcs2Convert, static_cast<std::size_t>(mbcsLen2), asIndex(*mstart)));
+			*mend = static_cast<intptr_t>(npp::unicode::utf8OffsetToWideOffset(mbcs2Convert, static_cast<std::size_t>(mbcsLen2), asIndex(*mend)));
+			if (*mstart >= len || *mend > len)
+			{
+				*mstart = 0;
+				*mend = 0;
+			}
+		}
+	}
+	else
+	{
+		_wideCharStr.empty();
+		*mstart = 0;
+		*mend = 0;
+	}
+	return _wideCharStr;
+	// npp-port-converters END char2wchar-offsets
+#else
 	// Do not process NULL pointer
 	if (!mbcs2Convert) return NULL;
 
@@ -524,11 +673,61 @@ const wchar_t* WcharMbcsConvertor::char2wchar(const char* mbcs2Convert, size_t c
 		*mend = 0;
 	}
 	return _wideCharStr;
+#endif
 }
 
 
 const char* WcharMbcsConvertor::wchar2char(const wchar_t* wcharStr2Convert, size_t codepage, int lenWc, int* pLenMbcs)
 {
+#ifndef _WIN32
+	// Portable branch (Linux port, decision D6): mirror of char2wchar(…, lenMbcs, …).
+	// lenWc counts wide code units, which on Linux are code points (UTF-32), and
+	// every codepage argument is treated as UTF-8. See port/converters-spec.md.
+	// npp-port-converters BEGIN wchar2char-length
+	(void)codepage;
+
+	if (!wcharStr2Convert)
+		return nullptr;
+
+	if (lenWc == 0 || (lenWc == -1 && wcharStr2Convert[0] == 0))
+	{
+		_multiByteStr.empty();
+		return _multiByteStr;
+	}
+
+	std::string converted;
+	int lenMbcs = 0;
+
+	if (lenWc == -1)
+	{
+		converted = npp::unicode::wideToUtf8CString(wcharStr2Convert);
+		lenMbcs = static_cast<int>(converted.size()) + 1; // terminator included, like the -1 call
+	}
+	else if (lenWc > 0)
+	{
+		converted = npp::unicode::wideToUtf8(wcharStr2Convert, static_cast<std::size_t>(lenWc));
+		lenMbcs = static_cast<int>(converted.size());
+	}
+	// Any other negative length is an invalid argument and converts nothing, like on Windows.
+
+	if (lenMbcs > 0)
+	{
+		_multiByteStr.sizeTo(lenMbcs);
+		char* const out = _multiByteStr;
+		std::copy(converted.begin(), converted.end(), out);
+		if (lenWc == -1)
+			_multiByteStr[lenMbcs - 1] = '\0';
+		else
+			_multiByteStr[lenMbcs] = '\0';
+	}
+	else
+		_multiByteStr.empty();
+
+	if (pLenMbcs)
+		*pLenMbcs = lenMbcs;
+	return _multiByteStr;
+	// npp-port-converters END wchar2char-length
+#else
 	if (!wcharStr2Convert)
 		return nullptr;
 
@@ -555,11 +754,82 @@ const char* WcharMbcsConvertor::wchar2char(const wchar_t* wcharStr2Convert, size
 	if (pLenMbcs)
 		*pLenMbcs = lenMbcs;
 	return _multiByteStr;
+#endif
 }
 
 
 const char* WcharMbcsConvertor::wchar2char(const wchar_t* wcharStr2Convert, size_t codepage, intptr_t* mstart, intptr_t* mend, int wcharLenIn, int* lenOut)
 {
+#ifndef _WIN32
+	// Portable branch (Linux port, decision D6): mirror of char2wchar(…, offsets…)
+	// with one deliberate asymmetry kept: the mapping guard uses < for *mend here,
+	// where the char2wchar() overload uses <=. See port/converters-spec.md.
+	// npp-port-converters BEGIN wchar2char-offsets
+	(void)codepage;
+
+	if (!wcharStr2Convert)
+		return nullptr;
+
+	// wcharLenIn == 0 never reaches the conversion (the early return below
+	// handles it), like on Windows.
+	if (wcharLenIn == 0 || (wcharLenIn == -1 && wcharStr2Convert[0] == 0))
+	{
+		_multiByteStr.empty();
+		*mstart = 0;
+		*mend = 0;
+		return _multiByteStr;
+	}
+
+	std::string converted;
+	int len = 0;
+
+	if (wcharLenIn == -1)
+	{
+		converted = npp::unicode::wideToUtf8CString(wcharStr2Convert);
+		len = static_cast<int>(converted.size()) + 1; // terminator included, like the -1 call
+	}
+	else if (wcharLenIn > 0)
+	{
+		converted = npp::unicode::wideToUtf8(wcharStr2Convert, static_cast<std::size_t>(wcharLenIn));
+		len = static_cast<int>(converted.size());
+	}
+	// Any other negative length is an invalid argument and converts nothing, like on Windows.
+
+	if (len > 0)
+	{
+		_multiByteStr.sizeTo(len);
+		char* const out = _multiByteStr;
+		std::copy(converted.begin(), converted.end(), out);
+		if (wcharLenIn == -1)
+			_multiByteStr[len - 1] = '\0';
+		else
+			_multiByteStr[len] = '\0';
+
+		const intptr_t wcharLenIn2 = wcharLenIn ? wcharLenIn : static_cast<intptr_t>(std::wcslen(wcharStr2Convert));
+		const auto asIndex = [](intptr_t offset) -> std::size_t { return offset < 0 ? 0u : static_cast<std::size_t>(offset); };
+		if (*mstart < wcharLenIn2 && *mend < wcharLenIn2) // note the < for *mend, unlike char2wchar()
+		{
+			*mstart = static_cast<intptr_t>(npp::unicode::wideOffsetToUtf8Offset(wcharStr2Convert, static_cast<std::size_t>(wcharLenIn2), asIndex(*mstart)));
+			*mend = static_cast<intptr_t>(npp::unicode::wideOffsetToUtf8Offset(wcharStr2Convert, static_cast<std::size_t>(wcharLenIn2), asIndex(*mend)));
+			if (*mstart >= len || *mend > len)
+			{
+				*mstart = 0;
+				*mend = 0;
+			}
+		}
+	}
+	else
+	{
+		_multiByteStr.empty();
+		*mstart = 0;
+		*mend = 0;
+	}
+
+	if (lenOut)
+		*lenOut = len;
+	return _multiByteStr;
+	// npp-port-converters END wchar2char-offsets
+#else
 	if (!wcharStr2Convert)
 		return nullptr;
 
@@ -606,6 +876,7 @@ const char* WcharMbcsConvertor::wchar2char(const wchar_t* wcharStr2Convert, size
 	if (lenOut)
 		*lenOut = len;
 	return _multiByteStr;
+#endif
 }
 
 

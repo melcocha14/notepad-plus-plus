@@ -89,6 +89,25 @@ Standalone harness, no application link needed (mirror `port/tests/t_unicode.cpp
 6. Empty input and null input for all four.
 7. Invalid UTF-8 inside the text: U+FFFD replacement, no crash, no out-of-bounds (run under ASan/UBSan).
 
+## Erratum — where this spec was wrong
+
+The implementation found four places where this document mis-described the code. The code wins; recorded here so
+nobody "fixes" the implementation back toward the spec.
+
+1. **"`mbcsLen == 0` means use `-1`" is unreachable.** Method 2 returns early for `mbcsLen == 0`
+   (`if (mbcsLen == 0 || (mbcsLen == -1 && mbcs2Convert[0] == 0))`), so the `mbcsLen ? mbcsLen : -1` ternary
+   only ever sees `-1` or a positive length.
+2. **With `mbcsLen == -1` the offset mapping is skipped entirely.** `mbcsLen2 = mbcsLen ? mbcsLen : strlen(...)`
+   evaluates to **-1**, so the `*mstart < mbcsLen2` guard can never pass. The `mstart`/`mend` overload is
+   effectively a plain conversion when called with the default `-1`, and the offsets come back untouched.
+   That is the existing behaviour and the port reproduces it.
+3. **The reset rule does not fire for out-of-range offsets.** The guard rejects those first, leaving the
+   offsets untouched. What actually triggers `(0, 0)` is a *mid-character* offset that maps to exactly `len`
+   (the cut character counts as one U+FFFD).
+4. **Method 1 needs a progress guard the spec omitted.** Windows never reports the whole buffer as
+   unprocessed; a buffer made of a single incomplete character converts with one U+FFFD instead of setting
+   `*pBytesNotProcessed == lenMbcs`. Reproduced, because callers advance by that value.
+
 ## What must NOT change
 
 - The public signatures (261 call sites) and `Common.h`.

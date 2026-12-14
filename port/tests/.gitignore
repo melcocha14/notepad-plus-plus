@@ -2,3 +2,5 @@
 *.o
 /t_unicode
 /t_unicode_asan
+/t_converters
+/t_converters_asan
