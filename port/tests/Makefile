@@ -253,3 +253,83 @@ clean: t_buffer_clean
 .PHONY: t_buffer_clean
 t_buffer_clean:
 	rm -f $(BUFFER_TARGET) $(BUFFER_TARGET)_asan
+
+# ---------------------------------------------------------------------------
+# t_nppio — standalone harness for the portable path/filename helpers of
+# PowerEditor/src/NppIO.cpp (the P1 seam adoption). Appended below the original
+# rules; the original targets above are extended by extra prerequisites, not
+# rewritten.
+#
+# The harness includes the REAL NppIO.cpp (not a copy), so its flags must
+# match the measurement: -std=c++20 and -I platform/compat so that the
+# #include <windows.h> inside NppIO.cpp resolves to the seam.
+# ---------------------------------------------------------------------------
+NPPIO_TARGET := t_nppio
+# NppIO.cpp calls Common.cpp's portable file helpers (doesFileExist,
+# pathRemoveFileSpec, expandEnv, GetLastErrorAsString, string2wstring, trim,
+# stringToLower, stringReplace, ...), so the real Common.cpp is linked too
+# (plus the npp_unicode primitives and sha-256 it needs), exactly like the
+# t_common target above.
+NPPIO_SOURCES := t_nppio.cpp \
+	$(SRC_DIR)/MISC/Common/Common.cpp \
+	$(SRC_DIR)/MISC/sha2/sha-256.cpp \
+	$(PLATFORM_DIR)/npp_unicode.cpp
+# NppIO.cpp itself is #included by t_nppio.cpp (like t_buffer.cpp does for
+# Buffer.cpp), so it is a header dependency, not a source of its own:
+# compiling it twice would give every Notepad_plus::... member two
+# definitions.
+NPPIO_HEADERS := $(SRC_DIR)/NppIO.cpp $(SRC_DIR)/ScintillaComponent/Buffer.h
+
+# Include paths: the props-derived set the measurement uses (NppIO.cpp's Linux
+# block pulls headers from ScintillaComponent/, MISC/..., and the seam;
+# lexilla/include and scintilla/include for the Scintilla headers the chain
+# includes). -O0: the harness links the real NppIO.cpp together with link
+# doubles for its not-yet-ported class dependencies (see the t_nppio.cpp
+# header comment); at -O2 GCC's interprocedural analysis sees through the
+# doubles and rejects unreachable code paths the doubles never serve.
+NPPIO_CXXFLAGS := -std=c++20 -O0 -Wall -Wextra -Werror \
+	-I$(SRC_DIR)/platform/compat -I$(PLATFORM_DIR) -I$(SRC_DIR)/MISC/sha2 \
+	-I$(SRC_DIR) \
+	-I$(SRC_DIR)/MISC \
+	-I$(SRC_DIR)/MISC/Common \
+	-I$(SRC_DIR)/MISC/Exception \
+	-I$(SRC_DIR)/MISC/PluginsManager \
+	-I$(SRC_DIR)/MISC/Process \
+	-I$(SRC_DIR)/MISC/RegExt \
+	-I$(SRC_DIR)/MISC/hmac \
+	-I$(SRC_DIR)/MISC/md5 \
+	-I$(SRC_DIR)/MISC/sha1 \
+	-I$(SRC_DIR)/MISC/sha512 \
+	-I$(SRC_DIR)/ScintillaComponent \
+	-I$(SRC_DIR)/WinControls \
+	-I$(SRC_DIR)/WinControls/Preference \
+	-I$(SRC_DIR)/WinControls/TrayIcon \
+	-I$(SRC_DIR)/WinControls/OpenSaveFileDialog \
+	-I$(SRC_DIR)/uchardet \
+	-I$(SRC_DIR)/json \
+	-I$(SRC_DIR)/pugixml \
+	-I../../lexilla/include \
+	-I../../scintilla/include
+
+$(NPPIO_TARGET): $(NPPIO_SOURCES) $(NPPIO_HEADERS)
+	$(CXX) $(NPPIO_CXXFLAGS) $(NPPIO_SOURCES) -o $@
+
+.PHONY: t_nppio_run t_nppio_sanitize_run
+
+t_nppio_run: $(NPPIO_TARGET)
+	./$(NPPIO_TARGET)
+
+$(NPPIO_TARGET)_asan: $(NPPIO_SOURCES) $(NPPIO_HEADERS)
+	$(CXX) $(NPPIO_CXXFLAGS) -g -fsanitize=address,undefined -fno-omit-frame-pointer $(NPPIO_SOURCES) -o $@
+
+t_nppio_sanitize_run: $(NPPIO_TARGET)_asan
+	./$(NPPIO_TARGET)_asan
+
+all: $(NPPIO_TARGET)
+test: t_nppio_run
+sanitize: t_nppio_sanitize_run
+clean: t_nppio_clean
+
+.PHONY: t_nppio_clean
+t_nppio_clean:
+	rm -f $(NPPIO_TARGET) $(NPPIO_TARGET)_asan

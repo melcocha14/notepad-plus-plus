@@ -12,3 +12,5 @@
 /t_common_asan
 /t_buffer
 /t_buffer_asan
+/t_nppio
+/t_nppio_asan

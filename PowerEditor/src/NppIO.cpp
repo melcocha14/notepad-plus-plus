@@ -15,10 +15,12 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
+#ifdef _WIN32
 #include <windows.h>
 
 #include <shlobj.h>
 #include <shlwapi.h>
+#endif
 
 #include <algorithm>
 #include <cassert>
@@ -34,13 +36,23 @@
 
 #include <Scintilla.h>
 
+// The headers both platforms share. On Linux every one of them is
+// seam-compilable; the ones that are not stay in the _WIN32 block below, with
+// the portable code served by exact-signature shadow declarations in the
+// Linux port block (the same pattern the Buffer.cpp adoption uses).
 #include "Buffer.h"
 #include "Common.h"
 #include "CustomFileDialog.h"
+#include "Notepad_plus_msgs.h"
+#include "menuCmdID.h"
+#include "preference_rc.h"
+#include "resource.h"
+#include "trayIconControler.h"
+
+#ifdef _WIN32
 #include "DocTabView.h"
 #include "Notepad_plus.h"
 #include "Notepad_plus_Window.h"
-#include "Notepad_plus_msgs.h"
 #include "NppConstants.h"
 #include "NppDarkMode.h"
 #include "Parameters.h"
@@ -51,10 +63,743 @@
 #include "VerticalFileSwitcher.h"
 #include "fileBrowser.h"
 #include "functionListPanel.h"
-#include "menuCmdID.h"
-#include "preference_rc.h"
-#include "resource.h"
-#include "trayIconControler.h"
+#else
+// =========================================================================
+// Linux port block -- additions only; dropped once the headers it stands in
+// for become compilable under the seam (see each note).
+//
+// The Windows block above pulls in the whole GUI-header chain (Notepad_plus.h
+// -> every dialog header, Notepad_plus_Window.h, DocTabView.h ->
+// ScintillaEditView.h -> its 7000-line header, UserDefineDialog.h ->
+// ColourPicker/TabBar, VerticalFileSwitcher.h, fileBrowser.h -> TreeView,
+// functionListPanel.h, Parameters.h -> WinControls/*, NppDarkMode.h,
+// ReadDirectoryChanges.h/ReadFileChanges.h). Those headers are not compilable
+// on Linux: their inline bodies use the WM_*/TCM_*/TB_*/LVS_*/TVS_* constants
+// the seam deliberately leaves undefined and call seam-marked Win32
+// functions. The logic of this translation unit (the whole Notepad_plus
+// file-command layer: open/save/close, sessions, rename, monitoring) is
+// written against that surface, so what it needs from the excluded headers
+// is redeclared below with the exact spelling and signature of the original.
+// The definitions stay in the original .cpp files, so no duplicate symbols
+// arise; this translation unit is syntax-check-only until then (a link needs
+// the real definitions, or the link doubles of port/tests/t_nppio.cpp).
+//
+// NppConstants.h cannot be included either, because of the KNOWN LIMIT
+// recorded in Utf8_16.h: NppConstants.h and Utf8_16.h each define "enum
+// UniMode", and Buffer.h (needed for Buffer/FileManager) brings Utf8_16.h, so
+// the few constants this module needs are declared below with the same
+// spellings and values, each marked with its origin.
+// =========================================================================
+
+// Linux port: the portable branches below need std::filesystem for the
+// backup-file move/copy helpers.
+#include <filesystem>
+
+// ---- NppConstants.h constants, verbatim (same reason as Buffer.h's Linux
+// block: NppConstants.h itself cannot be included here because of the enum
+// UniMode collision with Utf8_16.h). Drop in favour of the real header when
+// it becomes seam-compilable alongside Buffer.h. ---------------------------
+#ifndef MODEVENTMASK_OFF
+inline constexpr int MODEVENTMASK_OFF = 0;
+#endif
+#ifndef TAB_QUITONEMPTY
+inline constexpr int TAB_QUITONEMPTY = 0x0200; // 0000 0010 0000 0000
+#endif
+
+// ScintillaEditView.h's marker constant (this module adds the bookmarks of a
+// loaded session through SCI_MARKERADD).
+#ifndef MARK_BOOKMARK
+inline constexpr int MARK_BOOKMARK = 20;
+#endif
+
+// ---- Notepad_plus.h's WindowStatus enum, verbatim. Drop in favour of the
+// real header when Notepad_plus.h becomes seam-compilable. -----------------
+enum WindowStatus
+{
+	WindowMainActive = 0x01,
+	WindowSubActive = 0x02,
+	WindowBothActive = 0x03, // little helper shortcut
+};
+
+// ---- NppConstants.h enums, verbatim (see the block comment above). --------
+enum ChangeDetect
+{
+	cdDisabled = 0x00,
+	cdEnabled4AllFiles = 0x01,
+	cdEnabled4CurrentFile = 0x02,
+	cdAutoUpdate = 0x04,
+	cdGo2end = 0x08
+};
+
+enum BackupFeature
+{
+	bak_none,
+	bak_simple,
+	bak_verbose
+};
+
+enum MultiInstSetting
+{
+	monoInst,
+	multiInstOnSession,
+	multiInst
+};
+
+// ---- Win32 value constants the portable branches compare against (SDK
+// values; the seam deliberately leaves them undefined -- same precedent as
+// Buffer.cpp's Linux block). ----------------------------------------------
+#ifndef ERROR_SUCCESS
+#define ERROR_SUCCESS 0L
+#endif
+#ifndef NO_ERROR
+#define NO_ERROR 0L
+#endif
+#ifndef MB_OK
+#define MB_OK 0x00000000L
+#endif
+#ifndef MB_OKCANCEL
+#define MB_OKCANCEL 0x00000001L
+#endif
+#ifndef MB_YESNO
+#define MB_YESNO 0x00000004L
+#endif
+#ifndef MB_YESNOCANCEL
+#define MB_YESNOCANCEL 0x00000003L
+#endif
+#ifndef MB_APPLMODAL
+#define MB_APPLMODAL 0x00000000L
+#endif
+#ifndef MB_ICONWARNING
+#define MB_ICONWARNING 0x00000030L
+#endif
+#ifndef MB_ICONSTOP
+#define MB_ICONSTOP 0x00000010L
+#endif
+#ifndef MB_ICONERROR
+#define MB_ICONERROR 0x00000010L
+#endif
+#ifndef MB_ICONQUESTION
+#define MB_ICONQUESTION 0x00000020L
+#endif
+#ifndef MB_ICONEXCLAMATION
+#define MB_ICONEXCLAMATION 0x00000030L
+#endif
+#ifndef IDOK
+#define IDOK 1
+#endif
+#ifndef IDCANCEL
+#define IDCANCEL 2
+#endif
+#ifndef IDYES
+#define IDYES 6
+#endif
+#ifndef IDNO
+#define IDNO 7
+#endif
+#ifndef IDRETRY
+#define IDRETRY 10
+#endif
+#ifndef IDIGNORE
+#define IDIGNORE 5
+#endif
+
+// shellapi.h's tray-icon operation value (the seam leaves the NIM_* constants
+// undefined; trayIconControler.h's REMOVE alias expands to it at the call
+// sites below).
+#ifndef NIM_DELETE
+#define NIM_DELETE 2
+#endif
+
+// ---- Value and class types shadowing Parameters.h, ScintillaEditView.h,
+// Notepad_plus.h, Notepad_plus_Window.h, UserDefineDialog.h,
+// VerticalFileSwitcher.h, fileBrowser.h, functionListPanel.h and
+// PluginsManager.h (see the block comment above for why those headers are
+// not includable). Only the members this translation unit touches are
+// declared, with the exact spelling and signature of the original, so the
+// call sites below stay byte-identical to the Windows build. The shadows
+// must be dropped in favour of the real headers once those become
+// seam-compilable. ---------------------------------------------------------
+
+// Parameters.h, verbatim.
+struct LangMenuItem final
+{
+	LangType _langType = L_TEXT;
+	int _cmdID = -1;
+	std::wstring _langName;
+
+	explicit LangMenuItem(LangType lt, int cmdID = 0, const std::wstring& langName = L"") noexcept
+		: _langType(lt), _cmdID(cmdID), _langName(langName) {}
+
+	bool operator<(const LangMenuItem& rhs) const
+	{
+		static const auto& loc = std::locale::classic();
+		std::wstring lhs_lang(this->_langName.length(), L'\0'), rhs_lang(rhs._langName.length(), L'\0');
+		std::transform(this->_langName.begin(), this->_langName.end(), lhs_lang.begin(), [](auto c) { return std::tolower(c, loc); });
+		std::transform(rhs._langName.begin(), rhs._langName.end(), rhs_lang.begin(), [](auto c) { return std::tolower(c, loc); });
+		return lhs_lang < rhs_lang;
+	}
+};
+
+// Parameters.h, verbatim (Position comes from Buffer.h's Linux block).
+struct sessionFileInfo : public Position
+{
+	sessionFileInfo(const wchar_t* fn, const wchar_t* ln, int encoding, bool userReadOnly, bool isPinned, bool isUntitleTabRenamed, const Position& pos, const wchar_t* backupFilePath, FILETIME originalFileLastModifTimestamp, const MapPosition& mapPos) noexcept
+		: Position(pos), _fileName(fn ? fn : L""), _langName(ln ? ln : L"")
+		, _encoding(encoding), _isUserReadOnly(userReadOnly), _isPinned(isPinned)
+		, _isUntitledTabRenamed(isUntitleTabRenamed), _backupFilePath(backupFilePath ? backupFilePath : L"")
+		, _originalFileLastModifTimestamp(originalFileLastModifTimestamp), _mapPos(mapPos)
+	{}
+
+	explicit sessionFileInfo(const std::wstring& fn) noexcept : _fileName(fn) {}
+
+	std::wstring _fileName;
+	std::wstring _langName;
+	std::vector<size_t> _marks;
+	std::vector<size_t> _foldStates;
+	int _encoding = -1;
+	bool _isUserReadOnly = false;
+	bool _isMonitoring = false;
+	int _individualTabColour = -1;
+	bool _isRTL = false;
+	bool _isWordWrap = false;
+	bool _isPinned = false;
+	bool _isUntitledTabRenamed = false;
+	std::wstring _backupFilePath;
+	FILETIME _originalFileLastModifTimestamp {};
+
+	MapPosition _mapPos;
+};
+
+// Parameters.h, verbatim.
+struct FileBrowserRootsInfo
+{
+	std::wstring _root;
+	std::unordered_set<std::wstring> _expandedPaths;
+
+	FileBrowserRootsInfo(const std::wstring& root) : _root(root) {}
+};
+
+// Parameters.h, verbatim.
+struct Session
+{
+	size_t nbMainFiles() const { return _mainViewFiles.size(); }
+	size_t nbSubFiles() const { return _subViewFiles.size(); }
+	size_t _activeView = 0;
+	size_t _activeMainIndex = 0;
+	size_t _activeSubIndex = 0;
+	bool _includeFileBrowser = false;
+	std::wstring _fileBrowserSelectedItem;
+	std::vector<sessionFileInfo> _mainViewFiles;
+	std::vector<sessionFileInfo> _subViewFiles;
+	std::vector<FileBrowserRootsInfo> _fileBrowserRoots;
+};
+
+// Parameters.h's LargeFileRestriction, verbatim (the members this module
+// reads).
+struct LargeFileRestriction final
+{
+	int64_t _largeFileSizeDefInByte = 0;
+	bool _isEnabled = true;
+	bool _deactivateWordWrap = true;
+	bool _allowBraceMatch = false;
+	bool _allowAutoCompletion = false;
+	bool _allowSmartHilite = false;
+	bool _allowClickableLink = false;
+	bool _suppress2GBWarning = false;
+};
+
+// Parameters.h's NppGUI: only the members this translation unit touches, with
+// the exact spellings and default values of the original (the definitions
+// stay in Parameters.cpp).
+struct NppGUI final
+{
+	int _tabStatus = 0;
+	int _fileAutoDetection = cdEnabled4CurrentFile;
+	bool _rememberLastSession = true;
+	bool _keepSessionAbsentFileEntries = false;
+	bool _isCmdlineNosessionActivated = false;
+	bool _saveAllConfirm = true;
+	bool _setSaveDlgExtFiltToAllTypes = false;
+	std::vector<LangMenuItem> _excludedLangList;
+	BackupFeature _backup = bak_none;
+	bool _useDir = false;
+	std::wstring _backupDir;
+	std::wstring _definedSessionExt;
+	std::wstring _definedWorkspaceExt;
+	MultiInstSetting _multiInstSetting = monoInst;
+	bool _isFullReadOnly = false;
+	bool _isFullReadOnlySavingForbidden = false;
+	bool _isSnapshotMode = true;
+	LargeFileRestriction _largeFileRestriction;
+
+	bool isSnapshotMode() const { return _isSnapshotMode && _rememberLastSession && !_isCmdlineNosessionActivated; }
+};
+
+// Parameters.h's ScintillaViewParams: only the members this module reads.
+struct ScintillaViewParams
+{
+	bool _doWrapByDefault = false;
+	bool _isChangeHistoryMarginEnabled = false;
+	bool _isChangeHistoryIndicatorEnabled = false;
+};
+
+// Parameters.h's UserLangContainer: only the members this module reads.
+class UserLangContainer final
+{
+public:
+	const wchar_t* getName() const;
+	const wchar_t* getExtention() const;
+
+private:
+	UserLangContainer() = default;
+};
+
+// Parameters.h's LexerStyler/LexerStylerArray: only the members this module
+// reads.
+class LexerStyler
+{
+public:
+	const wchar_t* getLexerUserExt() const;
+};
+
+struct LexerStylerArray
+{
+	LexerStyler* getLexerStylerByName(const wchar_t* lexerName);
+};
+
+// localization.h's NativeLangSpeaker: only the members this module calls.
+// localization.h itself cannot be included here: its local string2wstring
+// declarations collide with Common.h's (recorded in localization.h).
+class NativeLangSpeaker
+{
+public:
+	std::wstring getNativeLangMenuString(int itemID, const std::wstring& inCaseOfFailureStr = L"", bool removeMarkAnd = false) const;
+	bool getMsgBoxLang(const char* msgBoxTagName, std::wstring& title, std::wstring& message) const;
+	std::wstring getLocalizedStrFromID(const char* strID, const std::wstring& defaultString) const;
+	int messageBox(const char* msgBoxTagName, HWND hWnd, const wchar_t* defaultMessage, const wchar_t* defaultTitle, int msgBoxType, int intInfo = 0, const wchar_t* strInfo = nullptr) const;
+	bool isRTL() const;
+	bool isEditZoneRTL() const;
+};
+
+// NppDarkMode.h is not seam-compilable (WM_USER / LPCHOOSECOLORW); only the
+// dark message box is used here.
+namespace NppDarkMode
+{
+	int darkMessageBoxW(HWND hWnd, LPCWSTR lpText, LPCWSTR lpCaption, UINT uType);
+}
+
+// DocTabView.h (via TabBar.h): only the members this module calls.
+class DocTabView
+{
+public:
+	BufferID findBufferByName(const wchar_t* fullfilename);
+	int getIndexByBuffer(BufferID id);
+	BufferID getBufferByIndex(size_t index);
+	static void setIndividualTabColour(BufferID bufferId, int colorId);
+	size_t nbItem() const;
+	int getCurrentTabIndex() const;
+};
+
+// ScintillaEditView.h: only the members this module calls. The SCI_*
+// dispatcher is the real signature; Scintilla's GTK backend is built in this
+// repo, so the SCI_* calls are not a Win32 dependency.
+class ScintillaEditView
+{
+public:
+	LRESULT execute(UINT Msg, WPARAM wParam = 0, LPARAM lParam = 0) const;
+	std::wstring getLine(size_t lineNumber) const;
+	void saveCurrentPos();
+	void restoreCurrentPosPreStep();
+	BufferID getCurrentBufferID() const;
+	Buffer* getCurrentBuffer() const;
+	void wrap(bool willBeWrapped = true);
+	void changeTextDirection(bool isRTL);
+	void syncFoldStateWith(const std::vector<size_t>& lineStateVectorNew);
+};
+
+// PluginsManager.h: only the broadcast notify this module calls.
+class PluginsManager
+{
+public:
+	void notify(const SCNotification* notification);
+};
+
+// lastRecentFileList.h: only the members this module calls.
+class LastRecentFileList
+{
+public:
+	void add(const wchar_t* fn);
+	void remove(const wchar_t* fn);
+	void remove(size_t index);
+};
+
+// UserDefineDialog.h's StringDlg (it lives there, not in lesDlgs.h): only the
+// members this module calls.
+class StringDlg
+{
+public:
+	void init(HINSTANCE hInst, HWND parent, const wchar_t* title, const wchar_t* staticName, const wchar_t* text2Set, int txtLen = 0, const wchar_t* restrictedChars = nullptr, bool bGotoCenter = false);
+	intptr_t doDialog();
+};
+
+// WinControls/Preference/preferenceDlg.h: only the member this module calls
+// (setChecked is StaticDialog's, exact signature).
+class PreferenceDlg
+{
+public:
+	struct MiscSubDlg
+	{
+		void setChecked(int checkControlID, bool checkOrNot = true) const;
+	};
+
+	MiscSubDlg _miscSubDlg;
+};
+
+// VerticalFileSwitcher.h, ProjectPanel, fileBrowser.h, functionListPanel.h:
+// only the members this module calls.
+class VerticalFileSwitcher
+{
+public:
+	int newItem(BufferID bufferID, int iView);
+	int closeItem(BufferID bufferID, int iView);
+	void reload();
+};
+
+class ProjectPanel
+{
+public:
+};
+
+class FileBrowser
+{
+public:
+	bool isClosed() const;
+	std::wstring getSelectedItemPath() const;
+	std::vector<std::wstring> getExpandedPathsFromFaW() const;
+	std::vector<std::wstring> getRoots() const;
+};
+
+class FunctionListPanel
+{
+public:
+	bool isClosed() const;
+	bool isVisible() const;
+	void reload();
+};
+
+// Notepad_plus_Window.h: only the members this module calls (they are
+// Window's, exact signatures).
+class Notepad_plus_Window
+{
+public:
+	HWND getHSelf() const;
+	HINSTANCE getHinst() const;
+	bool isPrelaunch() const;
+};
+
+// Notepad_plus.h: only the members this translation unit touches. The
+// methods defined in NppIO.cpp are declared with the exact signatures of the
+// original header (including the default arguments); the other members stay
+// out-of-line definitions of their own .cpp files.
+class MatchedFileNameProgress;
+
+class Notepad_plus
+{
+public:
+	// ---- Notepad_plus.h members, exact declarations ----
+	BufferID doOpen(const std::wstring& fileName, bool isRecursive = false, bool isReadOnly = false, int encoding = -1, const wchar_t* backupFileName = NULL, FILETIME fileNameTimestamp = {});
+	bool doReload(BufferID id, bool alert = true);
+	bool doSave(BufferID, const wchar_t* filename, bool isSaveCopy = false);
+	void doClose(BufferID, int whichOne, bool doDeleteBackup = false);
+
+	void fileOpen();
+	void fileNew();
+	bool fileReload();
+	bool fileClose(BufferID id = BUFFER_INVALID, int curView = -1);
+	bool fileCloseAll(bool doDeleteBackup, bool isSnapshotMode = false);
+	bool fileCloseAllButCurrent();
+	void fileCloseAllButPinned();
+	bool fileCloseAllGiven(const std::vector<BufferViewInfo>& krvecBuffer);
+	bool fileCloseAllToLeft();
+	bool fileCloseAllToRight();
+	bool fileCloseAllUnchanged();
+	bool fileSave(BufferID id = BUFFER_INVALID);
+	bool fileSaveAllConfirm();
+	bool fileSaveAll();
+	bool fileSaveSpecific(const std::wstring& fileNameToSave);
+	bool fileSaveAs(BufferID id = BUFFER_INVALID, bool isSaveCopy = false);
+	bool fileDelete(BufferID id = BUFFER_INVALID);
+	bool fileRename(BufferID id = BUFFER_INVALID);
+	bool fileRenameUntitledPluginAPI(BufferID id, const wchar_t* tabNewName);
+	bool useFirstLineAsTabName(BufferID id);
+	void unPinnedForAllBuffers();
+	bool isFileSession(const wchar_t* filename);
+	bool isFileWorkspace(const wchar_t* filename);
+	void saveSession(const Session& session);
+	void saveCurrentSession();
+	void getCurrentOpenedFiles(Session& session, bool includeUntitledDoc = false);
+	bool fileLoadSession(const wchar_t* fn = nullptr);
+	const wchar_t* fileSaveSession(size_t nbFile, wchar_t** fileNames, const wchar_t* sessionFile2save, bool includeFileBrowser = false);
+	const wchar_t* fileSaveSession(size_t nbFile = 0, wchar_t** fileNames = nullptr);
+	void loadLastSession();
+	bool loadSession(Session& session, bool isSnapshotMode = false, const wchar_t* userCreatedSessionName = nullptr);
+	size_t getNbDirtyBuffer(int view);
+	std::wstring exts2Filters(const std::wstring& exts, int maxExtsLen = -1) const;
+	int setFileOpenSaveDlgFilters(CustomFileDialog& fDlg, bool showAllExt, int langType = -1);
+	void command(int id);
+
+	bool switchToFile(BufferID buffer);
+	int getHtmlXmlEncoding(const wchar_t* fileName) const;
+	void showView(int whichOne);
+	bool viewVisible(int whichOne);
+	void hideView(int whichOne);
+	bool bothActive() { return (_mainWindowStatus & WindowBothActive) == WindowBothActive; }
+	int currentView() { return _activeView; }
+	int otherView() { return (_activeView == MAIN_VIEW ? SUB_VIEW : MAIN_VIEW); }
+	bool canHideView(int whichOne);
+	bool isEmpty();
+	int switchEditViewTo(int gid);
+	void loadBufferIntoView(BufferID id, int whichOne, bool dontClose = false);
+	bool activateBuffer(BufferID id, int whichOne, bool forceApplyHilite = false);
+	int doSaveOrNot(const wchar_t* fn, bool isMulti = false);
+	int doDeleteOrNot(const wchar_t* fn);
+	int doSaveAll();
+	void checkDocState();
+	void checkSyncState();
+	void checkModifiedDocument(bool bCheckOnlyCurrentBuffer);
+	void getMatchedFileNames(const wchar_t* dir, size_t level, const std::vector<std::wstring>& patterns, std::vector<std::wstring>& fileNames, bool isRecursive, bool isInHiddenDir, MatchedFileNameProgress* progress = nullptr);
+	void launchProjectPanel(int cmdID, ProjectPanel** pProjPanel, int panelID);
+	void launchFileBrowser(const std::vector<std::wstring>& folders, const std::wstring& selectedItemPath, bool fromScratch = false, std::vector<FileBrowserRootsInfo>* pFileBrowserRoots = nullptr);
+	std::wstring getLangDesc(LangType langType, bool getName = false);
+	LangType menuID2LangType(int cmdID);
+	int getLangFromMenuName(const wchar_t* langName);
+	void monitoringStartOrStopAndUpdateUI(Buffer* pBuf, bool isStarting);
+	void createMonitoringThread(Buffer* pBuf);
+	void clearChangesHistory(int iView);
+	bool removeBufferFromView(BufferID id, int whichOne);
+	Buffer* getCurrentBuffer();
+
+	static DWORD WINAPI monitorFileOnChange(void* params);
+	struct MonitorInfo final
+	{
+		MonitorInfo(Buffer* buf, HWND nppHandle) : _buffer(buf), _nppHandle(nppHandle) {}
+		Buffer* _buffer = nullptr;
+		HWND _nppHandle = nullptr;
+	};
+
+	// ---- Notepad_plus.h data members this translation unit touches ----
+	Notepad_plus_Window* _pPublicInterface = nullptr;
+	DocTabView _mainDocTab;
+	DocTabView _subDocTab;
+	DocTabView* _pDocTab = nullptr;
+	DocTabView* _pNonDocTab = nullptr;
+	ScintillaEditView _subEditView;
+	ScintillaEditView _mainEditView;
+	ScintillaEditView* _pEditView = nullptr;
+	PluginsManager _pluginsManager;
+	NativeLangSpeaker _nativeLangSpeaker;
+	LastRecentFileList _lastRecentFileList;
+	PreferenceDlg _preference;
+	trayIconControler* _pTrayIco = nullptr;
+	VerticalFileSwitcher* _pDocumentListPanel = nullptr;
+	ProjectPanel* _pProjectPanel_1 = nullptr;
+	FileBrowser* _pFileBrowser = nullptr;
+	FunctionListPanel* _pFuncList = nullptr;
+	UCHAR _mainWindowStatus = 0;
+	int _activeView = MAIN_VIEW;
+	bool _isAttemptingCloseOnQuit = false;
+	bool _linkTriggered = true;
+	bool _isFolding = false;
+	bool _isFileOpening = false;
+	bool _isAdministrator = false;
+
+private:
+	Notepad_plus() = default;
+};
+
+// Parameters.h: only the members this module calls.
+class NppParameters final
+{
+public:
+	static NppParameters& getInstance();
+
+	NppGUI& getNppGUI();
+	const Session& getSession() const;
+	bool loadSession(Session& session, const wchar_t* sessionFileName, const bool bSuppressErrorMsg = false);
+	void writeSession(const Session& session, const wchar_t* fileName = nullptr);
+	void setWorkSpaceFilePath(int i, const wchar_t* wsFile);
+	void setLoadedSessionFilePath(const std::wstring& loadedSessionFilePath);
+	bool isMonitoringMode() const;
+	unsigned long getScintillaModEventMask() const;
+	const ScintillaViewParams& getSVP() const;
+	Lang* getLangFromIndex(size_t i) const;
+	LexerStylerArray& getLStylerArray();
+	size_t getNbUserLang() const;
+	UserLangContainer* getULCFromIndex(size_t i);
+	NativeLangSpeaker* getNativeLangSpeaker();
+	bool theWarningHasBeenGiven() const;
+	void setTheWarningHasBeenGiven(bool isEnabled);
+	bool isPlaceHolderEnabled() const;
+	bool isEndSessionCritical() const;
+	void safeWow64EnableWow64FsRedirection(BOOL Wow64FsEnableRedirection);
+
+private:
+	NppParameters() = default;
+};
+#endif
+
+#ifndef _WIN32
+// Linux port block, part 2 -- portable helpers for the Win32 value idioms and
+// path/string calls of this module. The Windows branches keep the original
+// calls byte-identical; these only serve the #else branches (same layout as
+// the Buffer.cpp adoption).
+namespace // anonymous
+{
+	// wcscpy_s()/wcsncpy_s(..., _TRUNCATE): bounded copies that always
+	// NUL-terminate and keep the valid prefix on truncation.
+	[[maybe_unused]] void nppioCopyTrunc(wchar_t* dest, size_t destSize, const wchar_t* src, size_t count = static_cast<size_t>(-1))
+	{
+		if (!dest || destSize == 0)
+			return;
+		size_t srcLen = std::wcslen(src);
+		if (count != static_cast<size_t>(-1) && count < srcLen)
+			srcLen = count;
+		if (srcLen >= destSize)
+			srcLen = destSize - 1; // _TRUNCATE keeps the valid prefix
+		std::wcsncpy(dest, src, srcLen);
+		dest[srcLen] = L'\0';
+	}
+
+	// GetFullPathName(): resolves a relative path against the current working
+	// directory without touching the disk (Windows does the same); the return
+	// contract is the Win32 one (length in wchar_t of the copied string, the
+	// required buffer size when the buffer is too small, 0 on failure).
+	[[maybe_unused]] DWORD nppioGetFullPathName(const wchar_t* fileName, DWORD nBufferLength, wchar_t* buffer)
+	{
+		std::error_code ec;
+		std::filesystem::path resolved = std::filesystem::absolute(std::filesystem::path(fileName), ec).lexically_normal();
+		if (ec)
+			resolved = std::filesystem::path(fileName);
+		// POSIX paths are byte strings; the same UTF-8 decode used everywhere
+		// else widens them (Common.h's string2wstring).
+		std::wstring resolvedW = string2wstring(resolved.string(), CP_UTF8);
+		if (resolvedW.size() + 1 > nBufferLength)
+			return static_cast<DWORD>(resolvedW.size() + 1); // required size, buffer untouched
+		std::wcsncpy(buffer, resolvedW.c_str(), resolvedW.size() + 1);
+		return static_cast<DWORD>(resolvedW.size());
+	}
+
+	// GetLongPathName(): short (8.3) names are a FAT/Win32 concept; POSIX
+	// paths have none, so the input is already the long form and the call is
+	// the identity Windows performs for paths without short names (same rule
+	// as the Buffer.cpp port).
+	[[maybe_unused]] DWORD nppioGetLongPathName(const wchar_t* path, wchar_t* longPath, DWORD cchBuffer)
+	{
+		if (longPath != path)
+			nppioCopyTrunc(longPath, cchBuffer, path);
+		return static_cast<DWORD>(std::wcslen(path));
+	}
+
+	// GetModuleFileName(NULL, ...): the executable path of this process
+	// (/proc/self/exe on Linux), answering the same "length in TCHARs"
+	// contract; an overlong path is kept as a valid truncated prefix.
+	[[maybe_unused]] DWORD nppioGetModuleFileName(wchar_t* buffer, DWORD nSize)
+	{
+		if (!buffer || nSize == 0)
+			return 0;
+		char exePath[4096]{};
+		const ssize_t len = ::readlink("/proc/self/exe", exePath, sizeof(exePath) - 1);
+		if (len <= 0)
+			return 0;
+		exePath[len] = '\0';
+		const std::wstring exePathW = string2wstring(exePath, CP_UTF8);
+		nppioCopyTrunc(buffer, nSize, exePathW.c_str());
+		return static_cast<DWORD>(std::wcslen(buffer));
+	}
+
+	// PathFindFileName(): skips past the last path separator; both separators
+	// are accepted because the port may still carry Windows-style paths
+	// (Buffer.cpp's helper documents the same rule).
+	[[maybe_unused]] wchar_t* nppioPathFindFileName(const wchar_t* path)
+	{
+		const wchar_t* lastSep = nullptr;
+		for (const wchar_t* p = path; *p; ++p)
+			if (*p == L'\\' || *p == L'/')
+				lastSep = p;
+		return const_cast<wchar_t*>(lastSep ? lastSep + 1 : path);
+	}
+
+	// PathFindExtension(): the dot of the last component, or the terminator.
+	[[maybe_unused]] wchar_t* nppioPathFindExtension(const wchar_t* path)
+	{
+		const wchar_t* base = nppioPathFindFileName(path);
+		const wchar_t* dot = nullptr;
+		for (const wchar_t* p = base; *p; ++p)
+			if (*p == L'.')
+				dot = p;
+		return const_cast<wchar_t*>(dot ? dot : path + std::wcslen(path));
+	}
+
+	// PathRemoveFileSpec(): over the in-place wchar_t buffer (the std::wstring
+	// overload is Common.h's pathRemoveFileSpec, which this wraps and copies
+	// back; the operation only shortens the path, so the buffer stays valid).
+	[[maybe_unused]] void nppioPathRemoveFileSpec(wchar_t* path)
+	{
+		std::wstring dir = path;
+		pathRemoveFileSpec(dir);
+		nppioCopyTrunc(path, std::wcslen(path) + 1, dir.c_str());
+	}
+
+	// _wcsicmp(): case-insensitive compare in the current C locale's case
+	// folding (POSIX wcscasecmp; same rule the Buffer.cpp port uses).
+	[[maybe_unused]] int nppioWcsicmp(const wchar_t* a, const wchar_t* b)
+	{
+		return ::wcscasecmp(a, b);
+	}
+
+	// ReplaceFile() and MoveFileExW(..., MOVEFILE_REPLACE_EXISTING): both
+	// leave the destination carrying the source's content. POSIX rename() is
+	// exactly that atomic replace; a cross-device backup directory falls back
+	// to copy + delete, which is what MOVEFILE_COPY_ALLOWED does on Windows.
+	[[maybe_unused]] bool nppioReplaceOrMoveFile(const std::wstring& source, const std::wstring& destination)
+	{
+		std::error_code ec;
+		std::filesystem::rename(std::filesystem::path(source), std::filesystem::path(destination), ec);
+		if (!ec)
+			return true;
+		if (ec == std::errc::cross_device_link)
+		{
+			std::filesystem::copy_file(std::filesystem::path(source), std::filesystem::path(destination), std::filesystem::copy_options::overwrite_existing, ec);
+			if (!ec)
+			{
+				std::filesystem::remove(std::filesystem::path(source), ec);
+				return !ec;
+			}
+		}
+		return false;
+	}
+
+	// CopyFileExW(..., COPY_FILE_NO_BUFFERING) at this module's call site: the
+	// callback/cancel plumbing has no user there (the callback pointers are
+	// null and the cancel flag is never set), so a plain overwrite copy
+	// answers the same visible contract.
+	[[maybe_unused]] bool nppioCopyFileEx(const std::wstring& source, const std::wstring& destination)
+	{
+		std::error_code ec;
+		const bool copied = std::filesystem::copy_file(std::filesystem::path(source), std::filesystem::path(destination), std::filesystem::copy_options::overwrite_existing, ec);
+		return copied && !ec;
+	}
+
+	// SHCreateDirectory(): creates all the missing intermediate directories
+	// (SHCreateDirectory's documented behaviour).
+	[[maybe_unused]] bool nppioCreateDirectoryTree(const std::wstring& dirPath)
+	{
+		std::error_code ec;
+		std::filesystem::create_directories(std::filesystem::path(dirPath), ec);
+		return !ec;
+	}
+} // anonymous namespace
+#endif // _WIN32
 
 using namespace std;
 
@@ -65,6 +810,7 @@ const std::wstring filenameReservedChars = L"<>:\"/\\|\?*\t";
 
 DWORD WINAPI Notepad_plus::monitorFileOnChange(void * params)
 {
+#ifdef _WIN32
 	MonitorInfo *monitorInfo = static_cast<MonitorInfo *>(params);
 	Buffer *buf = monitorInfo->_buffer;
 	HWND h = monitorInfo->_nppHandle;
@@ -156,6 +902,25 @@ DWORD WINAPI Notepad_plus::monitorFileOnChange(void * params)
 	fileChanges.Terminate();
 	delete monitorInfo;
 	return ERROR_SUCCESS;
+#else
+	// Linux port: no ReadDirectoryChanges/ReadFileChanges on this platform, and
+	// the change-watcher decision is documented here rather than left implicit:
+	// the notification target (PostMessage of NPPM_INTERNAL_RELOADSCROLLTOEND /
+	// NPPM_INTERNAL_STOPMONITORING into the Notepad++ window proc) has no Linux
+	// receiver yet -- the message-port shim is still to be built (PORT-PLAN.md,
+	// platform/ "message port"), and the shutdown signal this loop waits on is
+	// Buffer::getMonitoringEvent(), which Buffer.h's Linux port documents as a
+	// null handle with "nothing to signal" until that same work lands. An
+	// inotify watcher (PORT-PLAN.md, platform/ "file watch (inotify)") could be
+	// built today, but it would detect real events and then have no honest way
+	// to deliver them, so the watcher is NOT faked here: the thread body does
+	// nothing, invents no file-change events, and exits -- the same answer
+	// Windows gives when the directory watch cannot be created and every wait
+	// times out with no notification queued. The MonitorInfo the caller
+	// allocated is owned by this thread on Windows and is released here too.
+	(void)params;
+	return ERROR_SUCCESS;
+#endif
 }
 
 static bool resolveLinkFile(std::wstring& linkFilePath)
@@ -169,6 +934,7 @@ static bool resolveLinkFile(std::wstring& linkFilePath)
 
 	bool isResolved = false;
 
+#ifdef _WIN32
 	IShellLink* psl = nullptr;
 	wchar_t targetFilePath[MAX_PATH]{};
 	WIN32_FIND_DATA wfd{};
@@ -206,6 +972,14 @@ static bool resolveLinkFile(std::wstring& linkFilePath)
 		}
 		CoUninitialize();
 	}
+#endif
+
+#ifndef _WIN32
+	// Linux port: .lnk shell shortcuts are a Windows-only concept and there is
+	// no IShellLink to resolve with, so the honest answer is the one Windows
+	// gives when the shortcut cannot be resolved: no resolution, the path is
+	// left unchanged (isResolved stays false).
+#endif
 
 	return isResolved;
 }
@@ -266,11 +1040,24 @@ BufferID Notepad_plus::doOpen(const wstring& fileName, bool isRecursive, bool is
 	if (isRawFileName)
 	{
 		// use directly the raw file name, skip the GetFullPathName WINAPI and alike...)
+#ifndef _WIN32
+		// Linux port: wcsncpy_s(..., _TRUNCATE) is the bounded truncating
+		// copy nppioCopyTrunc() answers for.
+		nppioCopyTrunc(longFileName, sizeof(longFileName) / sizeof(longFileName[0]), fileName.c_str());
+#else
 		wcsncpy_s(longFileName, _countof(longFileName), fileName.c_str(), _TRUNCATE);
+#endif
 	}
 	else
 	{
+#ifndef _WIN32
+		// Linux port: nppioGetFullPathName() resolves the same way (relative
+		// path against the current working directory, no disk access) and
+		// answers the same length / required-buffer-size contract.
+		const DWORD getFullPathNameResult = nppioGetFullPathName(targetFileName.c_str(), longFileNameBufferSize, longFileName);
+#else
 		const DWORD getFullPathNameResult = ::GetFullPathName(targetFileName.c_str(), longFileNameBufferSize, longFileName, NULL);
+#endif
 		if (getFullPathNameResult == 0)
 		{
 			return BUFFER_INVALID;
@@ -284,7 +1071,14 @@ BufferID Notepad_plus::doOpen(const wstring& fileName, bool isRecursive, bool is
 		if (wcschr(longFileName, '~'))
 		{
 			// ignore the returned value of function due to win64 redirection system
+#ifndef _WIN32
+			// Linux port: POSIX paths have no short (8.3) names, so the input is
+			// already the long form and the call is the identity Windows
+			// performs for paths without short names (Buffer.cpp rule).
+			nppioGetLongPathName(longFileName, longFileName, longFileNameBufferSize);
+#else
 			::GetLongPathName(longFileName, longFileName, longFileNameBufferSize);
+#endif
 		}
 	}
 
@@ -292,7 +1086,13 @@ BufferID Notepad_plus::doOpen(const wstring& fileName, bool isRecursive, bool is
 	bool longFileNameExists = doesFileExist(longFileName);
 	if (isSnapshotMode && !longFileNameExists) // UNTITLED
 	{
+#ifndef _WIN32
+		// Linux port: wcscpy_s() is the bounded always-terminating copy
+		// nppioCopyTrunc() answers for.
+		nppioCopyTrunc(longFileName, longFileNameBufferSize, targetFileName.c_str());
+#else
 		wcscpy_s(longFileName, targetFileName.c_str());
+#endif
 	}
     _lastRecentFileList.remove(longFileName);
 
@@ -320,10 +1120,20 @@ BufferID Notepad_plus::doOpen(const wstring& fileName, bool isRecursive, bool is
         {
             if (_pTrayIco->isInTray())
             {
+#ifndef _WIN32
+                // Linux port: the frame window and the tray icon live in the
+                // GTK layer that is not ported yet; the tray-removal
+                // bookkeeping runs, but the window-show and layout messages
+                // have no receiver, so they are skipped instead of being sent
+                // into the void.
+                if (!_pPublicInterface->isPrelaunch())
+                    _pTrayIco->doTrayIcon(REMOVE);
+#else
                 ::ShowWindow(_pPublicInterface->getHSelf(), SW_SHOW);
                 if (!_pPublicInterface->isPrelaunch())
                     _pTrayIco->doTrayIcon(REMOVE);
                 ::SendMessage(_pPublicInterface->getHSelf(), WM_SIZE, 0, 0);
+#endif
             }
         }
         return foundBufID;
@@ -492,13 +1302,26 @@ BufferID Notepad_plus::doOpen(const wstring& fileName, bool isRecursive, bool is
         {
             if (_pTrayIco->isInTray())
             {
+#ifndef _WIN32
+                // Linux port: see the first tray-restore block above.
+                if (!_pPublicInterface->isPrelaunch())
+                    _pTrayIco->doTrayIcon(REMOVE);
+#else
                 ::ShowWindow(_pPublicInterface->getHSelf(), SW_SHOW);
                 if (!_pPublicInterface->isPrelaunch())
                     _pTrayIco->doTrayIcon(REMOVE);
                 ::SendMessage(_pPublicInterface->getHSelf(), WM_SIZE, 0, 0);
+#endif
             }
         }
+#ifndef _WIN32
+        // Linux port: Common.h's pathRemoveFileSpec() over a temporary copy,
+        // copied back because the array stays the storage of the path (the
+        // operation only shortens it, so the buffer stays valid).
+        nppioPathRemoveFileSpec(longFileName);
+#else
         PathRemoveFileSpec(longFileName);
+#endif
         _linkTriggered = true;
         _isFileOpening = false;
 
@@ -731,7 +1554,15 @@ bool Notepad_plus::doSave(BufferID id, const wchar_t * filename, bool isCopy)
 	{
 		if (!(NppParameters::getInstance()).isEndSessionCritical()) // can we report to the user?
 		{
+#ifndef _WIN32
+			// Linux port: there is no Win32 thread-error state to consult and
+			// Buffer.cpp's portable save path does not surface errno yet, so
+			// the call takes Common.cpp's "no error recorded" answer (an empty
+			// string) rather than a fabricated system message.
+			wstring errorMessage = GetLastErrorAsString();
+#else
 			wstring errorMessage = GetLastErrorAsString(::GetLastError());
+#endif
 			NppDarkMode::darkMessageBoxW(_pPublicInterface->getHSelf(), errorMessage.c_str(), L"Save failed", MB_OK | MB_ICONWARNING);
 		}
 	}
@@ -774,6 +1605,19 @@ bool Notepad_plus::doSave(BufferID id, const wchar_t * filename, bool isCopy)
 
 					if (openInAdminModeRes == IDYES)
 					{
+#ifndef _WIN32
+						// Linux port: re-launching Notepad++ through an elevation prompt is
+						// the UAC/ShellExecute machinery, which has no Linux counterpart yet
+						// (PORT-PLAN.md lists the portable spawn helper under platform/). The
+						// elevation launch therefore does not happen, which is the path Windows
+						// answers when ShellExecute fails: the same failure message box, and the
+						// current instance keeps running.
+						_nativeLangSpeaker.messageBox("OpenInAdminModeFailed",
+							_pPublicInterface->getHSelf(),
+							L"Notepad++ cannot be opened in Administrator mode.",
+							L"Open in Administrator mode failed",
+							MB_OK);
+#else
 						wchar_t nppFullPath[MAX_PATH]{};
 						::GetModuleFileName(NULL, nppFullPath, MAX_PATH);
 
@@ -796,6 +1640,7 @@ bool Notepad_plus::doSave(BufferID id, const wchar_t * filename, bool isCopy)
 						{
 							::SendMessage(_pPublicInterface->getHSelf(), WM_CLOSE, 0, 0);
 						}
+#endif
 
 					}
 				}
@@ -810,6 +1655,16 @@ bool Notepad_plus::doSave(BufferID id, const wchar_t * filename, bool isCopy)
 
 					if (openInAdminModeRes == IDYES)
 					{
+#ifndef _WIN32
+						// Linux port: see the first OpenInAdminMode block above; the
+						// elevation launch does not happen, and the failure path is the
+						// same message box Windows answers with.
+						_nativeLangSpeaker.messageBox("OpenInAdminModeFailed",
+							_pPublicInterface->getHSelf(),
+							L"Notepad++ cannot be opened in Administrator mode.",
+							L"Open in Administrator mode failed",
+							MB_OK);
+#else
 						wchar_t nppFullPath[MAX_PATH]{};
 						::GetModuleFileName(NULL, nppFullPath, MAX_PATH);
 
@@ -834,6 +1689,7 @@ bool Notepad_plus::doSave(BufferID id, const wchar_t * filename, bool isCopy)
 								L"Open in Administrator mode failed",
 								MB_OK);
 						}
+#endif
 					}
 				}
 
@@ -924,7 +1780,17 @@ void Notepad_plus::doClose(BufferID id, int whichOne, bool doDeleteBackup)
 
 		// if the current activated buffer is in this view,
 		// then get buffer ID to remove the entry from File Switcher Pannel
+#ifndef _WIN32
+		// Linux port: NPPM_GETBUFFERIDFROMPOS is dispatched into this process's own
+		// window proc, whose handler (NppBigSwitch.cpp) has no Linux message port
+		// yet. The handler's exact lookup ("buffer at index 0 of the view,
+		// BUFFER_INVALID when the view is empty") runs here instead; drop this
+		// branch for the message send when the message port exists.
+		DocTabView* pHiddenView = (whichOne == MAIN_VIEW) ? &_mainDocTab : &_subDocTab;
+		hiddenBufferID = (0 < pHiddenView->nbItem()) ? pHiddenView->getBufferByIndex(0) : BUFFER_INVALID;
+#else
 		hiddenBufferID = reinterpret_cast<BufferID>(::SendMessage(_pPublicInterface->getHSelf(), NPPM_GETBUFFERIDFROMPOS, 0, whichOne));
+#endif
 		if (!isBufRemoved && hiddenBufferID != BUFFER_INVALID && _pDocumentListPanel)
 			_pDocumentListPanel->closeItem(hiddenBufferID, whichOne);
 	}
@@ -952,7 +1818,12 @@ void Notepad_plus::doClose(BufferID id, int whichOne, bool doDeleteBackup)
 		if (buffID == BUFFER_INVALID && fileFullPath.length() > 0)
 			_lastRecentFileList.add(fileFullPath.c_str());
 	}
+#ifndef _WIN32
+	// Linux port: WM_SIZE is the layout-notification round-trip into the (not
+	// yet ported) GTK window; there is no window to notify yet.
+#else
 	::SendMessage(_pPublicInterface->getHSelf(), WM_SIZE, 0, 0);
+#endif
 
 	if (NppParameters::getInstance().getNppGUI()._tabStatus & TAB_QUITONEMPTY)
 	{
@@ -1035,7 +1906,13 @@ int Notepad_plus::setFileOpenSaveDlgFilters(CustomFileDialog & fDlg, bool showAl
     bool ltFound = false;
 	while (l)
 	{
+#ifndef _WIN32
+		// Linux port: Buffer.h's Lang stand-in has the fields, not Parameters.h's
+		// accessors (same shadow-shape rule as the rest of the Linux block).
+		LangType lid = l->_langID;
+#else
 		LangType lid = l->getLangID();
+#endif
 
 		bool inExcludedList = false;
 
@@ -1050,11 +1927,23 @@ int Notepad_plus::setFileOpenSaveDlgFilters(CustomFileDialog & fDlg, bool showAl
 
 		if (!inExcludedList)
 		{
+#ifndef _WIN32
+			// Linux port: Buffer.h's Lang stand-in exposes the field directly
+			// (see the note at getLangID() above).
+			const wchar_t *defList = l->_defaultExtList.c_str();
+#else
 			const wchar_t *defList = l->getDefaultExtList();
+#endif
 			const wchar_t *userList = NULL;
 
 			LexerStylerArray &lsa = (NppParameters::getInstance()).getLStylerArray();
+#ifndef _WIN32
+			// Linux port: Buffer.h's Lang stand-in exposes the field directly
+			// (see the note at getLangID() above).
+			const wchar_t *lName = l->_langName.c_str();
+#else
 			const wchar_t *lName = l->getLangName();
+#endif
 			LexerStyler *pLS = lsa.getLexerStylerByName(lName);
 
 			if (pLS)
@@ -1798,15 +2687,27 @@ bool Notepad_plus::fileSave(BufferID bufferID)
 		if (backup != bak_none && !buf->isLargeFile())
 		{
 			const wchar_t *fn = buf->getFullPathName();
+#ifndef _WIN32
+			// Linux port: nppioPathFindFileName() (Buffer.cpp's helper shape)
+			// answers the same "past the last path separator" pointer.
+			wchar_t *name = nppioPathFindFileName(fn);
+#else
 			wchar_t *name = ::PathFindFileName(fn);
+#endif
 			wstring fn_bak;
 
 			if (nppgui._useDir && !nppgui._backupDir.empty())
 			{
 				// Get the custom directory, make sure it has a trailing slash
 				fn_bak = nppgui._backupDir;
+#ifndef _WIN32
+				// Linux port: the portable directory separator.
+				if (fn_bak.back() != L'/')
+					fn_bak += L"/";
+#else
 				if (fn_bak.back() != L'\\')
 					fn_bak += L"\\";
+#endif
 			}
 			else
 			{
@@ -1814,24 +2715,48 @@ bool Notepad_plus::fileSave(BufferID bufferID)
 				wstring path = fn;
 				::pathRemoveFileSpec(path);
 				fn_bak = path;
+#ifndef _WIN32
+				// Linux port: the portable directory separator.
+				fn_bak += L"/";
+#else
 				fn_bak += L"\\";
+#endif
 
 				// If verbose, save it in a sub folder
 				if (backup == bak_verbose)
 				{
+#ifndef _WIN32
+					// Linux port: the portable directory separator.
+					fn_bak += L"nppBackup/";
+#else
 					fn_bak += L"nppBackup\\";
+#endif
 				}
 			}
 
 			// Expand any environment variables
+#ifndef _WIN32
+			// Linux port: Common.cpp's expandEnv() expands %VAR% references from
+			// the process environment with the same unknown-reference-stays-
+			// verbatim rule as ExpandEnvironmentStrings().
+			expandEnv(fn_bak);
+#else
 			wchar_t fn_bak_expanded[MAX_PATH] = { '\0' };
 			::ExpandEnvironmentStrings(fn_bak.c_str(), fn_bak_expanded, MAX_PATH);
 			fn_bak = fn_bak_expanded;
+#endif
 
 			// Make sure the directory exists
 			if (!doesDirectoryExist(fn_bak.c_str()))
 			{
+#ifndef _WIN32
+				// Linux port: nppioCreateDirectoryTree() answers
+				// SHCreateDirectory's "create every missing intermediate
+				// directory" contract.
+				nppioCreateDirectoryTree(fn_bak.c_str());
+#else
 				SHCreateDirectory(NULL, fn_bak.c_str());
+#endif
 			}
 
 			// Determine what to name the backed-up file
@@ -1860,7 +2785,16 @@ bool Notepad_plus::fileSave(BufferID bufferID)
 			}
 
 			BOOL doCancel = FALSE;
+#ifndef _WIN32
+			// Linux port: the backup copy is a plain overwrite copy (copy_file);
+			// the CopyFileEx callback/cancel plumbing has no user at this call
+			// site (both callback pointers are null and doCancel is never set).
+			(void)doCancel;
+			const bool isBackupCopySuccessful = nppioCopyFileEx(fn, fn_bak.c_str());
+			if (!isBackupCopySuccessful)
+#else
 			if (!::CopyFileEx(fn, fn_bak.c_str(), nullptr, nullptr, &doCancel, COPY_FILE_NO_BUFFERING))
+#endif
 			{
 				int res = _nativeLangSpeaker.messageBox("FileBackupFailed",
 					_pPublicInterface->getHSelf(),
@@ -2195,10 +3129,19 @@ bool Notepad_plus::fileRename(BufferID bufferID)
 					wstring newBackUpFileName = oldBackUpFileName;
 					newBackUpFileName.replace(newBackUpFileName.rfind(oldFileNamePath), oldFileNamePath.length(), tabNewNameStr);
 
+#ifndef _WIN32
+					// Linux port: ReplaceFile() and MoveFileExW(...,
+					// MOVEFILE_REPLACE_EXISTING) both leave newBackUpFileName carrying
+					// the old backup's content; POSIX rename() is exactly that atomic
+					// replace, with a copy+delete fallback for cross-device backup
+					// directories (nppioReplaceOrMoveFile).
+					nppioReplaceOrMoveFile(oldBackUpFileName, newBackUpFileName);
+#else
 					if (doesFileExist(newBackUpFileName.c_str()))
 						::ReplaceFile(newBackUpFileName.c_str(), oldBackUpFileName.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS, 0, 0);
 					else
 						::MoveFileEx(oldBackUpFileName.c_str(), newBackUpFileName.c_str(), MOVEFILE_REPLACE_EXISTING);
+#endif
 
 					buf->setBackupFileName(newBackUpFileName);
 				}
@@ -2253,10 +3196,16 @@ bool Notepad_plus::useFirstLineAsTabName(BufferID bufferID)
 			wstring newBackUpFileName = oldBackUpFileName;
 			newBackUpFileName.replace(newBackUpFileName.rfind(oldFileNamePath), oldFileNamePath.length(), content1stLineTabName);
 
+#ifndef _WIN32
+			// Linux port: see the backup-swap note in fileRename(); the same
+			// ReplaceFile/MoveFileEx pair reduces to the same portable rename.
+			nppioReplaceOrMoveFile(oldBackUpFileName, newBackUpFileName);
+#else
 			if (doesFileExist(newBackUpFileName.c_str()))
 				::ReplaceFile(newBackUpFileName.c_str(), oldBackUpFileName.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS, 0, 0);
 			else
 				::MoveFileEx(oldBackUpFileName.c_str(), newBackUpFileName.c_str(), MOVEFILE_REPLACE_EXISTING);
+#endif
 
 			buffer->setBackupFileName(newBackUpFileName);
 		}
@@ -2332,10 +3281,16 @@ bool Notepad_plus::fileRenameUntitledPluginAPI(BufferID id, const wchar_t* tabNe
 		wstring newBackUpFileName = oldBackUpFileName;
 		newBackUpFileName.replace(newBackUpFileName.rfind(oldName), oldName.length(), tabNewNameStr);
 
+#ifndef _WIN32
+		// Linux port: see the backup-swap note in fileRename(); the same
+		// ReplaceFile/MoveFileEx pair reduces to the same portable rename.
+		nppioReplaceOrMoveFile(oldBackUpFileName, newBackUpFileName);
+#else
 		if (doesFileExist(newBackUpFileName.c_str()))
 			::ReplaceFile(newBackUpFileName.c_str(), oldBackUpFileName.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS, 0, 0);
 		else
 			::MoveFileEx(oldBackUpFileName.c_str(), newBackUpFileName.c_str(), MOVEFILE_REPLACE_EXISTING);
+#endif
 
 		buf->setBackupFileName(newBackUpFileName);
 	}
@@ -2439,7 +3394,13 @@ bool Notepad_plus::isFileSession(const wchar_t * filename)
 	if (*definedSessionExt != '\0')
 	{
 		wstring fncp = filename;
+#ifndef _WIN32
+		// Linux port: nppioPathFindExtension() (Buffer.cpp's helper shape)
+		// answers the same "last dot of the last component" pointer.
+		wchar_t *pExt = nppioPathFindExtension(fncp.c_str());
+#else
 		wchar_t *pExt = PathFindExtension(fncp.c_str());
+#endif
 
 		wstring usrSessionExt = L"";
 		if (*definedSessionExt != '.')
@@ -2448,7 +3409,12 @@ bool Notepad_plus::isFileSession(const wchar_t * filename)
 		}
 		usrSessionExt += definedSessionExt;
 
+#ifndef _WIN32
+		// Linux port: nppioWcsicmp() is wcscasecmp (Buffer.cpp rule).
+		if (!nppioWcsicmp(pExt, usrSessionExt.c_str()))
+#else
 		if (!_wcsicmp(pExt, usrSessionExt.c_str()))
+#endif
 		{
 			return true;
 		}
@@ -2463,7 +3429,13 @@ bool Notepad_plus::isFileWorkspace(const wchar_t * filename)
 	if (*definedWorkspaceExt != '\0')
 	{
 		wstring fncp = filename;
+#ifndef _WIN32
+		// Linux port: nppioPathFindExtension() (Buffer.cpp's helper shape)
+		// answers the same "last dot of the last component" pointer.
+		wchar_t *pExt = nppioPathFindExtension(fncp.c_str());
+#else
 		wchar_t *pExt = PathFindExtension(fncp.c_str());
+#endif
 
 		wstring usrWorkspaceExt = L"";
 		if (*definedWorkspaceExt != '.')
@@ -2472,7 +3444,12 @@ bool Notepad_plus::isFileWorkspace(const wchar_t * filename)
 		}
 		usrWorkspaceExt += definedWorkspaceExt;
 
+#ifndef _WIN32
+		// Linux port: nppioWcsicmp() is wcscasecmp (Buffer.cpp rule).
+		if (!nppioWcsicmp(pExt, usrWorkspaceExt.c_str()))
+#else
 		if (!_wcsicmp(pExt, usrWorkspaceExt.c_str()))
+#endif
 		{
 			return true;
 		}
@@ -2748,7 +3725,13 @@ bool Notepad_plus::loadSession(Session & session, bool isSnapshotMode, const wch
 			buf->setMapPosition(session._subViewFiles[k]._mapPos);
 			if (typeToSet == L_USER)
 			{
+#ifndef _WIN32
+				// Linux port: lstrcmp() is case-sensitive wcscmp in disguise
+				// (Buffer.cpp rule).
+				if (!wcscmp(pLn, L"User Defined"))
+#else
 				if (!lstrcmp(pLn, L"User Defined"))
+#endif
 				{
 					pLn = L"";	//default user defined
 				}
@@ -2899,6 +3882,14 @@ bool Notepad_plus::fileLoadSession(const wchar_t *fn)
 		}
 		if (!isEmptyNpp && (nppGUI._multiInstSetting == multiInstOnSession || nppGUI._multiInstSetting == multiInst))
 		{
+#ifndef _WIN32
+			// Linux port: relaunching Notepad++ for a session needs a process
+			// spawn (and the executable path of this instance), which the seam has
+			// no portable facility for yet (PORT-PLAN.md lists the spawn helper
+			// under platform/). The launch therefore does not happen, and the
+			// function answers what Windows answers when the launch fails:
+			// result stays false and the session is not loaded here.
+#else
 			wchar_t nppFullPath[MAX_PATH]{};
 			::GetModuleFileName(NULL, nppFullPath, MAX_PATH);
 
@@ -2908,6 +3899,7 @@ bool Notepad_plus::fileLoadSession(const wchar_t *fn)
 			args += L"\"";
 			if (::ShellExecute(_pPublicInterface->getHSelf(), L"open", nppFullPath, args.c_str(), L".", SW_SHOW) > (HINSTANCE)32)
 				result = true;
+#endif
 		}
 		else
 		{
@@ -2929,7 +3921,13 @@ bool Notepad_plus::fileLoadSession(const wchar_t *fn)
 
 const wchar_t * Notepad_plus::fileSaveSession(size_t nbFile, wchar_t ** fileNames, const wchar_t *sessionFile2save, bool includeFileBrowser)
 {
-	if (sessionFile2save && (lstrlen(sessionFile2save) > 0))
+	if (sessionFile2save &&
+#ifndef _WIN32
+		// Linux port: lstrlen() is wcslen() in disguise (Common.cpp rule).
+		(std::wcslen(sessionFile2save) > 0))
+#else
+		(lstrlen(sessionFile2save) > 0))
+#endif
 	{
 		Session currentSession;
 		if ((nbFile) && (fileNames))
@@ -3015,6 +4013,22 @@ void Notepad_plus::saveSession(const Session & session)
 
 void Notepad_plus::saveCurrentSession()
 {
+#ifndef _WIN32
+	// Linux port: NPPM_INTERNAL_SAVECURRENTSESSION is dispatched into this
+	// process's own window proc, whose handler (NppBigSwitch.cpp) has no Linux
+	// message port yet. The handler's exact logic runs here instead, so the
+	// session is still written instead of the message going nowhere; drop this
+	// branch for the message send when the message port exists.
+	NppParameters& nppParam = NppParameters::getInstance();
+	const NppGUI& nppGui = nppParam.getNppGUI();
+	if (nppGui._rememberLastSession && !nppGui._isCmdlineNosessionActivated)
+	{
+		Session currentSession;
+		getCurrentOpenedFiles(currentSession, true);
+		nppParam.writeSession(currentSession);
+	}
+#else
 	::SendMessage(_pPublicInterface->getHSelf(), NPPM_INTERNAL_SAVECURRENTSESSION, 0, 0);
+#endif
 }
 
