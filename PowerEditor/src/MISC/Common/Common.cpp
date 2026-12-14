@@ -17,6 +17,11 @@
 
 #include "Common.h"
 
+#ifndef _WIN32
+// Portable UTF-8 <-> wide conversion (decision D6: wchar_t is UTF-32 on Linux).
+#include "../../platform/npp_unicode.h"
+#endif
+
 #include <windows.h>
 
 #include <commctrl.h>
@@ -606,6 +611,7 @@ const char* WcharMbcsConvertor::wchar2char(const wchar_t* wcharStr2Convert, size
 
 std::wstring string2wstring(const std::string& rString, UINT codepage)
 {
+#ifdef _WIN32
 	// includes null terminator
 	const int len = ::MultiByteToWideChar(codepage, 0, rString.c_str(), -1, nullptr, 0);
 	if (len > 0)
@@ -616,10 +622,20 @@ std::wstring string2wstring(const std::string& rString, UINT codepage)
 		return str;
 	}
 	return L"";
+#else
+	// The port is UTF-8 end to end. Linux has no ANSI code page, so every codepage
+	// argument is treated as UTF-8; a Windows-written file in a legacy code page is
+	// therefore decoded as UTF-8 and its invalid bytes become U+FFFD rather than
+	// being silently reinterpreted. The result excludes the terminator, exactly like
+	// the Windows branch above.
+	(void)codepage;
+	return npp::unicode::utf8ToWide(rString);
+#endif
 }
 
 std::string wstring2string(const std::wstring& rwString, UINT codepage)
 {
+#ifdef _WIN32
 	// includes null terminator
 	const int len = ::WideCharToMultiByte(codepage, 0, rwString.c_str(), -1, nullptr, 0, nullptr, nullptr);
 	if (len > 0)
@@ -630,6 +646,12 @@ std::string wstring2string(const std::wstring& rwString, UINT codepage)
 		return str;
 	}
 	return "";
+#else
+	// See the note in string2wstring(): UTF-8 only on Linux, terminator excluded,
+	// which is what the Windows branch returns as well.
+	(void)codepage;
+	return npp::unicode::wideToUtf8(rwString);
+#endif
 }
 
 
