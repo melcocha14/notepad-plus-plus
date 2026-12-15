@@ -236,9 +236,15 @@ file-level round-trips without any Win32 header. Burn-down metric = compile erro
 | `uchardet` (26), `pugixml`, `platform` (new) | 28 | 0 | **0** |
 | **Total** | **124** | **82** | **2,336** |
 
-32 of the 124 TUs compile with no diagnostic at all, and the four modules adopted so far measure
-**0 errors / 0 markers**: `Utf8_16.cpp`, `EncodingMapper.cpp`, `localization.cpp` (`Common.cpp` is at
-378/89, down from 398/90, and is the next target).
+**P1 is closed.** The seven exit-set modules measure **0 errors / 0 markers**: `Utf8_16.cpp`,
+`EncodingMapper.cpp`, `localization.cpp`, `Common.cpp`, `Buffer.cpp`, `NppIO.cpp`, `Parameters.cpp` — the
+last one in commit `f1c2e5821`, which also made `Parameters.h` compile standalone for the first time and so
+unblocked the 57 TUs that had been shadowing its types. 36 of the 124 TUs compile with no diagnostic at all
+and the tree sits at 1,584 markers / 11,951 errors.
+
+What P1 did NOT deliver, and P2 must: there is still no settings store. `platform/npp_settings` replaces the
+registry (XDG locations, atomic writes, a format that round-trips) and is the first unit of P2; wiring it into
+`Parameters` is the second. Every registry read today answers "no stored value".
 
 Earlier runs of this table were measured at `-std=c++17` while the product builds at `stdcpp20`, which
 counted product-legal C++20 as failures; the tool now uses the product standard and the "files that need a
